@@ -60,6 +60,9 @@ A panel at the top of the screen that shows what your coding agents are doing.
   `Next release` is renamed to that version then.
 - A pull request that must not ship in the next release is opened as a draft,
   and stays one until it may.
+- The maintainer approves every merge. An agent opens the pull request and
+  gets its checks green, then stops: it does not merge, and does not turn on
+  auto-merge, unless the maintainer has said to for that pull request.
 - `swift build` by itself only links after the Rust library has been built
   (the script does both), and it needs to write outside what a sandboxed
   shell allows.
