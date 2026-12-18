@@ -127,7 +127,7 @@ Sessions started from T3 Code show up like any other. Clicking one brings T3 Cod
 
 **[Download the latest release](https://github.com/bryan-inagaki/code-alert/releases/latest)**, unzip it, and move **Code Alert** to your Applications folder. It needs macOS 15 or later. The app is signed and notarised, so it opens without a warning.
 
-From the next version on, when a newer version is out, the panel says so and offers **Install**. Nothing is downloaded or installed until you click it, and it never asks for a password. If a copy can't update itself (it runs from a disk image, or you can't write to its folder), the button opens the release page instead. Copies of 0.2.0 and older can't install from the panel, so they need one more download by hand.
+From the next version on, when a newer version is out, the panel says so and offers **Install**. Nothing is downloaded or installed until you click it, and Code Alert never asks for a password (macOS may still ask, in the rare case where the app's permissions changed since it started). If a copy can't update itself (it runs from a disk image, or you can't write to its folder), the button opens the release page instead. Copies of 0.2.0 and older can't install from the panel, so they need one more download by hand.
 
 Or build it yourself, with [Rust](https://rustup.rs) and Xcode with Swift 6:
 

@@ -102,7 +102,11 @@ if [ -n "$UPDATE_KEY" ]; then
     echo "Could not read update::FEED from app/src/update.rs." >&2
     exit 1
   fi
+  # With the key, the feed itself must be signed with it too (Settings ST8.11): Sparkle then reads
+  # no feed that is not. It must also name this app's bundle id (release.sh writes it), so a feed
+  # signed with the same key for another app is refused.
   /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $FEED" -c "Add :SUPublicEDKey string $UPDATE_KEY" \
+    -c "Add :SURequireSignedFeed bool true" -c "Add :SURequireFeedBundleIdentifier bool true" \
     "$APP/Contents/Info.plist"
 else
   echo "No update key in $KEY_FILE: this copy cannot install updates from the app; it will offer the release page." >&2

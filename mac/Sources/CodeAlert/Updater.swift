@@ -17,6 +17,10 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     private var id: UInt64?
     /// The feed to read, from the latest `fetch_update`, and no other (Settings ST8.10).
     private var feed: String?
+    /// The archive's address as reported in `update_found`, the only one that may be downloaded.
+    private var reported: String?
+    /// A download was asked for at another address: it is stopped as soon as it starts.
+    private var refuseDownload = false
     /// A check may start: set by `fetch_update`, used up by the check it starts.
     private var mayCheck = false
     /// The engine said to relaunch and Sparkle was told to install: quitting now is part of it.
@@ -64,6 +68,7 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
         if let why = Updater.cannotInstall(bundle) {
             debug("updater not started: \(why)")
         } else {
+            Updater.keepNoCookies()
             let updater = SPUUpdater(hostBundle: bundle, applicationBundle: bundle, userDriver: self, delegate: self)
             // Its requests name the asker as Code-Alert and nothing more; it never looks by itself.
             updater.userAgentString = "Code-Alert"
@@ -81,6 +86,23 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
             }
         }
         report(["t": "updater", "able": able])
+    }
+
+    /// Sparkle's requests use the app's shared cookie store (its sessions are made from the default
+    /// configuration). It is set to take no cookie, and any it holds for GitHub, where the feed and
+    /// the archives come from, is removed, so the updater's requests neither keep nor send one
+    /// (MA19.4). The look's own request (AppModel) uses an ephemeral session of its own and does not
+    /// handle cookies at all, so this does not touch it.
+    static func keepNoCookies() {
+        let store = HTTPCookieStorage.shared
+        store.cookieAcceptPolicy = .never
+        let hosts = ["github.com", "githubusercontent.com"]
+        for cookie in store.cookies ?? [] {
+            let domain = cookie.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            if hosts.contains(where: { domain == $0 || domain.hasSuffix("." + $0) }) {
+                store.deleteCookie(cookie)
+            }
+        }
     }
 
     /// Why this copy cannot install a newer version itself, or `nil` when it can: conditions (1) to
@@ -144,6 +166,9 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
         guard sparkle != nil else { return }
         if snap.cancel_update {
             debug("updater: cancel")
+            // The engine gives this after the word to relaunch only when the new copy did not start
+            // in time (Settings ST8.13): the relaunch is over, and a later quit ends the session.
+            relaunching = false
             end()
         }
         if let fetch = snap.fetch_update {
@@ -197,6 +222,8 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
         pending = nil
         id = word.id
         feed = word.url
+        reported = nil
+        refuseDownload = false
         mayCheck = true
         expected = 0
         received = 0
@@ -237,6 +264,8 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     /// a second to tell its installer; while it is unpacking, the quit waits for the ready question
     /// (answered with skip) or the end of the session, for at most 15 seconds.
     func endForQuit(done: @escaping () -> Void) -> Bool {
+        // After the word to relaunch the quit is part of the swap; a cancel after it (the engine's,
+        // when the new copy did not start in time) clears the mark first.
         guard sparkle != nil, !relaunching else { return false }
         let wait = armed
         guard end() else { return false }
@@ -333,12 +362,23 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
         }
         heldFound = reply
         heldStage = state.stage
-        guard !appcastItem.isInformationOnlyUpdate, let file = appcastItem.fileURL else {
+        // Only a whole archive, at the address the engine is shown, may be fetched: Sparkle would
+        // try a delta first and fall back to the whole archive without asking (Settings ST8.11).
+        if let why = Updater.notWholeArchive(appcastItem) {
+            failed(why)
+            return
+        }
+        guard let file = appcastItem.fileURL else {
             failed("the feed offers no archive")
             return
         }
-        debug("updater: found \(appcastItem.displayVersionString) at \(file.absoluteString)")
-        report(["t": "update_found", "id": id, "version": appcastItem.displayVersionString, "url": file.absoluteString])
+        debug("updater: found \(appcastItem.displayVersionString) (\(appcastItem.versionString)) at \(file.absoluteString)")
+        // Both versions go to the engine: the one shown and the one Sparkle compares and installs by.
+        reported = file.absoluteString
+        report([
+            "t": "update_found", "id": id, "version": appcastItem.displayVersionString,
+            "build": appcastItem.versionString, "url": file.absoluteString,
+        ])
     }
 
     func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
@@ -360,6 +400,12 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     }
 
     func showDownloadInitiated(cancellation: @escaping () -> Void) {
+        if refuseDownload {
+            // The download is at an address the engine did not see: stopped before it goes on.
+            refuseDownload = false
+            cancellation()
+            return
+        }
         cancelDownload = cancellation
         expected = 0
         received = 0
@@ -432,12 +478,43 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
         feed
     }
 
+    /// Why an item is not a whole archive this app may fetch, or `nil` when it is: an item for
+    /// information only, a delta, or one that lists deltas (SUAppcastItem.h `deltaUpdates`).
+    static func notWholeArchive(_ item: SUAppcastItem) -> String? {
+        if item.isInformationOnlyUpdate { return "the feed offers no archive" }
+        if item.isDeltaUpdate { return "the feed offers a delta" }
+        if let deltas = item.deltaUpdates, !deltas.isEmpty { return "the feed offers deltas besides the archive" }
+        return nil
+    }
+
+    /// Sparkle's own last word before it shows or fetches an item: one that is not a whole archive
+    /// goes no further, and the check ends with an error, reported as failed.
+    func updater(_ updater: SPUUpdater, shouldProceedWithUpdate updateItem: SUAppcastItem, updateCheck: SPUUpdateCheck) throws {
+        if let why = Updater.notWholeArchive(updateItem) {
+            throw NSError(domain: "CodeAlert", code: 2, userInfo: [NSLocalizedDescriptionKey: why])
+        }
+    }
+
     func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         // Only the check that `fetch_update` asked for.
         guard mayCheck, updateCheck == .updates, id != nil else {
             throw NSError(domain: "CodeAlert", code: 1, userInfo: [NSLocalizedDescriptionKey: "Code Alert looks only when asked"])
         }
         mayCheck = false
+    }
+
+    /// The last look at the archive's request. Only the address reported in `update_found` (and
+    /// let through by the engine) may be fetched. This hook returns nothing and cannot stop the
+    /// download by itself: on another address the install is reported failed, the session ends
+    /// (which stops a download already started), and a download that starts after this is stopped
+    /// at once in `showDownloadInitiated`. Its address is also emptied so it reaches no host.
+    func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
+        guard let url = request.url?.absoluteString, let reported, url == reported, id != nil else {
+            refuseDownload = true
+            request.url = URL(string: "about:blank")
+            failed("the download is not at the address the engine let through")
+            return
+        }
     }
 
     func updater(_ updater: SPUUpdater, shouldDownloadReleaseNotesForUpdate updateItem: SUAppcastItem) -> Bool {

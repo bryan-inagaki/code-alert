@@ -289,12 +289,16 @@ pub enum Act {
     },
     /// "Cancel" while a version is being installed (Settings ST8.13).
     UpdateCancel,
-    /// What the feed offers, for the install `id` (Settings ST8.11).
+    /// What the feed offers, for the install `id` (Settings ST8.11): the version it shows
+    /// (`sparkle:shortVersionString`), the version Sparkle compares (`sparkle:version`) as `build`,
+    /// and the archive's address.
     UpdateFound {
         #[serde(default)]
         id: u64,
         #[serde(default)]
         version: String,
+        #[serde(default)]
+        build: String,
         #[serde(default)]
         url: String,
     },
@@ -1656,18 +1660,21 @@ impl Engine {
                 self.word_fetch = Some(FetchUpdate { url: update::FEED.to_string(), id: self.install_id });
             }
             Act::UpdateCancel => {
-                if self.live && self.installing() {
+                // Once the word to relaunch is given the swap is under way: Cancel does nothing.
+                if self.live && self.installing() && !matches!(self.install, Install::Ready { relaunched: Some(_) }) {
                     self.install = Install::Idle;
                     self.stop_updater();
                 }
             }
-            Act::UpdateFound { id, version, url } => {
+            Act::UpdateFound { id, version, build, url } => {
                 if !self.live || id != self.install_id {
                     return;
                 }
                 // What the feed offers is weighed once per install.
                 let Install::Downloading { version: clicked, heard, allowed: allowed @ false, .. } = &mut self.install else { return };
-                if version == *clicked && update::archive_ok(&url) {
+                // Both of the feed's versions must be the one clicked: the one shown and the one
+                // Sparkle compares and installs by.
+                if version == *clicked && build == *clicked && update::archive_ok(&url) {
                     *heard = now;
                     *allowed = true;
                     self.word_download = true;
@@ -4815,9 +4822,14 @@ mod update_tests {
         act(e, Act::UpdateInstall { version: "99.0.0".into() }, now)
     }
 
+    /// What Swift reports for a feed whose two versions agree.
     fn found(e: &mut Engine, version: &str, url: &str, now: Instant) -> Snapshot {
+        found_build(e, version, version, url, now)
+    }
+
+    fn found_build(e: &mut Engine, version: &str, build: &str, url: &str, now: Instant) -> Snapshot {
         let id = e.install_id;
-        act(e, Act::UpdateFound { id, version: version.into(), url: url.into() }, now)
+        act(e, Act::UpdateFound { id, version: version.into(), build: build.into(), url: url.into() }, now)
     }
 
     fn progress(e: &mut Engine, state: &str, part: Option<f64>, now: Instant) -> Snapshot {
@@ -4941,11 +4953,40 @@ mod update_tests {
     }
 
     #[test]
+    fn the_version_sparkle_compares_must_also_be_the_clicked_one() {
+        let now = Instant::now();
+        for build in ["99.0.1", "100", "", "98.0.0", "99.0.0 "] {
+            let mut e = able(now);
+            install(&mut e, now);
+            let snap = found_build(&mut e, "99.0.0", build, ARCHIVE, now);
+            assert!(!snap.download_update, "{build:?}");
+            assert!(snap.cancel_update, "{build:?}");
+            assert_eq!(state(&snap), "failed", "{build:?}");
+        }
+        // The other way round: a matching build with another shown version.
+        let mut e = able(now);
+        install(&mut e, now);
+        assert_eq!(state(&found_build(&mut e, "99.0.1", "99.0.0", ARCHIVE, now)), "failed");
+    }
+
+    #[test]
+    fn a_second_report_of_what_the_feed_offers_for_the_same_install_is_ignored() {
+        let now = Instant::now();
+        let mut e = able(now);
+        install(&mut e, now);
+        assert!(found(&mut e, "99.0.0", ARCHIVE, now).download_update);
+        for (version, url) in [("99.0.0", ARCHIVE), ("99.0.1", ARCHIVE), ("99.0.0", "https://example.com/a.zip")] {
+            let snap = found(&mut e, version, url, now);
+            assert_eq!((snap.download_update, snap.cancel_update, state(&snap)), (false, false, "downloading"), "{version} {url}");
+        }
+    }
+
+    #[test]
     fn a_report_for_another_install_or_out_of_turn_changes_nothing() {
         let now = Instant::now();
         let mut e = able(now);
         install(&mut e, now);
-        let snap = act(&mut e, Act::UpdateFound { id: 2, version: "99.0.0".into(), url: ARCHIVE.into() }, now);
+        let snap = act(&mut e, Act::UpdateFound { id: 2, version: "99.0.0".into(), build: "99.0.0".into(), url: ARCHIVE.into() }, now);
         assert!(!snap.download_update);
         let snap = act(&mut e, Act::UpdateProgress { id: 0, state: "failed".into(), part: None }, now);
         assert_eq!(state(&snap), "downloading");
@@ -4954,7 +4995,7 @@ mod update_tests {
         // Idle: before any install, and after a cancel.
         let mut e = able(now);
         for a in [
-            Act::UpdateFound { id: 0, version: "99.0.0".into(), url: ARCHIVE.into() },
+            Act::UpdateFound { id: 0, version: "99.0.0".into(), build: "99.0.0".into(), url: ARCHIVE.into() },
             Act::UpdateProgress { id: 0, state: "ready".into(), part: None },
             Act::UpdateProgress { id: 0, state: "failed".into(), part: None },
         ] {
@@ -5084,6 +5125,36 @@ mod update_tests {
         assert_eq!((snap.cancel_update, state(&snap)), (false, "failed"));
     }
 
+    #[test]
+    fn cancel_does_nothing_once_the_word_to_relaunch_was_given() {
+        let now = Instant::now();
+        let mut e = ready(now);
+        let relaunched = now + Duration::from_secs(5);
+        assert!(e.update(Input::default(), relaunched).relaunch_update);
+        let snap = act(&mut e, Act::UpdateCancel, relaunched + Duration::from_secs(1));
+        assert_eq!((snap.cancel_update, state(&snap)), (false, "ready"));
+        assert_eq!(e.install, Install::Ready { relaunched: Some(relaunched) });
+        // The sixty seconds after the word still fail it, with cancel_update.
+        let t = relaunched + Duration::from_secs(60);
+        let snap = e.update(Input::default(), t);
+        assert_failed(&mut e, snap, t, "no relaunch after a refused cancel");
+    }
+
+    #[test]
+    fn check_now_during_an_install_does_nothing_when_no_look_is_out() {
+        let now = Instant::now();
+        let mut e = able(now);
+        // The first look was answered by `told`; none is out.
+        install(&mut e, now);
+        let snap = act(&mut e, Act::CheckUpdateNow, now + Duration::from_secs(1));
+        assert_eq!((snap.check_update.clone(), snap.update_check), (None, None));
+        found(&mut e, "99.0.0", ARCHIVE, now + Duration::from_secs(2));
+        progress(&mut e, "ready", None, now + Duration::from_secs(2));
+        approval(&mut e.store, "s1", now + Duration::from_secs(2));
+        let snap = act(&mut e, Act::CheckUpdateNow, now + Duration::from_secs(3));
+        assert_eq!((snap.check_update.clone(), snap.update_check, state(&snap)), (None, None, "ready"));
+    }
+
     /// The install failed in `e`: `failed`, `cancel_update` once, and `install` false for the rest
     /// of the run, also after a new report from Swift.
     fn assert_failed(e: &mut Engine, snap: Snapshot, now: Instant, why: &str) {
@@ -5200,6 +5271,17 @@ mod update_tests {
             for a in [Act::UpdateInstall { version: n.version.clone() }, Act::CheckUpdateNow, Act::UpdateCancel] {
                 let snap = act(&mut e, a, now + Duration::from_secs(3600));
                 assert_eq!((snap.check_update.clone(), snap.fetch_update.clone(), snap.cancel_update, snap.download_update, snap.relaunch_update), (None, None, false, false, false), "{name}");
+                assert_eq!((note(&snap).state, note(&snap).part), (state, part), "{name}");
+            }
+            // Reports from an updater are ignored: a demo never starts one.
+            for a in [
+                Act::UpdateFound { id: e.install_id, version: n.version.clone(), build: n.version.clone(), url: ARCHIVE.into() },
+                Act::UpdateProgress { id: e.install_id, state: "ready".into(), part: None },
+                Act::UpdateProgress { id: e.install_id, state: "failed".into(), part: None },
+                Act::UpdateProgress { id: e.install_id, state: "downloading".into(), part: Some(90.0) },
+            ] {
+                let snap = act(&mut e, a, now + Duration::from_secs(3600));
+                assert_eq!((snap.cancel_update, snap.download_update, snap.relaunch_update), (false, false, false), "{name}");
                 assert_eq!((note(&snap).state, note(&snap).part), (state, part), "{name}");
             }
         }
