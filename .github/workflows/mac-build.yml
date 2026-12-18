@@ -13,8 +13,11 @@ permissions:
 jobs:
   build:
     name: Tests and build
-    # The app needs macOS 15 and Swift 6 (mac/Package.swift).
-    runs-on: macos-15
+    # The app needs macOS 15 and Swift 6 (mac/Package.swift). The Intel image, because GitHub's
+    # Apple Silicon Mac runners can queue for an hour or more when it is short of them, and this
+    # one starts in seconds. The app that is handed out is built on Apple Silicon, by hand; what
+    # this proves is that the tests pass on macOS and that the app still compiles and bundles.
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       # Held to one exact commit (v7.0.1), so a moved tag cannot change what runs here.
