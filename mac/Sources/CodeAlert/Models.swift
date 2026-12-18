@@ -155,7 +155,11 @@ struct Pill: Codable, Equatable {
 
 struct UpdateNote: Codable, Equatable {
     var version: String
+    /// This copy's own version.
+    var current: String
     var url: String
+    /// Show the update notice at the bottom of the open panel (Shell MA18).
+    var card: Bool
 }
 
 struct EmptyState: Codable, Equatable {
@@ -234,6 +238,8 @@ struct PlaySound: Codable, Equatable {
 /// The person's preferences, as kept in ~/.code-alert/settings.json (app/src/settings.rs).
 struct Settings: Codable, Equatable {
     var onboarded: Bool
+    /// The version whose notice was put off with "Later". Only the engine changes it.
+    var update_skipped: String
     var expand_on_hover: Bool
     var hover_delay: Double
     var collapse_on_leave: Bool
@@ -300,6 +306,8 @@ struct Snapshot: Codable, Equatable {
     var check_update: String?
     /// A newer version has been released.
     var update: UpdateNote?
+    /// How the latest look went, from the first "Check Now" on: "checking", "failed", "newer" or "current".
+    var update_check: String?
     var settings: Settings
     var agents: AgentsView
 }

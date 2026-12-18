@@ -38,7 +38,7 @@ if arguments.contains("--help") || arguments.contains("-h") {
           code-alert                        run the panel
           code-alert --samples              run the panel with made-up sessions
           code-alert --screenshot FILE      save a picture of the open panel with sample sessions, then exit
-                     [--demo asks|cut|calm|busy|solo|empty]  which sample sessions
+                     [--demo asks|cut|calm|busy|solo|empty|update]  which sample sessions
                      [--demo setup-welcome|setup-connect|setup-sounds|setup-behaviour|setup-tour]
                                                a step of setup
                      [--closed]                the pill instead of the open panel

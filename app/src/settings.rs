@@ -46,6 +46,8 @@ pub const SYSTEM_SOUNDS: &[&str] = &[
 pub struct Settings {
     /// The guided setup was finished or skipped (Panel PN14.10), or an agent was connected outside it.
     pub onboarded: bool,
+    /// The newer version whose notice the person put off with `Later` (ST8.6). Only the engine changes it.
+    pub update_skipped: String,
 
     // ---- Panel ----
     pub expand_on_hover: bool,
@@ -133,6 +135,7 @@ impl Default for Settings {
         }
         Self {
             onboarded: false,
+            update_skipped: String::new(),
             expand_on_hover: true,
             hover_delay: 0.15,
             collapse_on_leave: true,

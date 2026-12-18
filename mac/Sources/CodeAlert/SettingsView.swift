@@ -358,6 +358,17 @@ private struct ShortcutsTab: View {
 private struct AboutTab: View {
     @ObservedObject var model: AppModel
 
+    /// What the latest look said, beside "Check Now" (Settings ST8.7). A newer version is named by
+    /// the line above, so it adds nothing.
+    private func checkSaid(_ state: String?, version: String) -> String? {
+        switch state {
+        case "checking": return "Checking…"
+        case "current": return "Code Alert \(version) is up to date."
+        case "failed": return "Couldn't check. Try again later."
+        default: return nil
+        }
+    }
+
     var body: some View {
         let agents = model.snap.agents
         Form {
@@ -369,6 +380,15 @@ private struct AboutTab: View {
                     }
                 }
                 Switch(label: "Check for updates", help: "Asks GitHub once a day for the number of the latest version. Nothing about you or your work is sent.", value: model.binding(\.check_for_updates))
+                LabeledContent {
+                    Button("Check Now") { model.send("check_update_now") }
+                        .disabled(model.snap.update_check == "checking")
+                } label: {
+                    Text("Look for a newer version now")
+                    if let said = checkSaid(model.snap.update_check, version: agents.version) {
+                        Text(said)
+                    }
+                }
                 Text("A panel at the top of your screen for the coding agents running on this Mac. Your sessions stay on this computer: no account, no licence, and nothing about them sent anywhere.")
                     .foregroundStyle(.secondary)
             }

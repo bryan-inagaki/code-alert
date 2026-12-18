@@ -41,6 +41,8 @@ const HOOK_CHECK: Duration = Duration::from_secs(20);
 /// How often the app is asked to look for a newer version, and how soon again when it got no answer.
 const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
 const UPDATE_RETRY: Duration = Duration::from_secs(3600);
+/// How long a look for a newer version counts as out while it has no answer (Settings ST8.2, ST8.7).
+const LOOK_WAIT: Duration = Duration::from_secs(30);
 /// Repairs allowed per agent inside `REPAIR_WINDOW` before giving up.
 const REPAIR_LIMIT: usize = 3;
 const REPAIR_WINDOW: Duration = Duration::from_secs(600);
@@ -117,6 +119,27 @@ struct Tour {
 }
 
 type Rgb = [u8; 3];
+
+/// The state of the latest look for a newer version, from the first "Check Now" on (Settings ST8.7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LookState {
+    /// Asked for at this time, with no answer yet.
+    Checking(Instant),
+    Failed,
+    Newer,
+    Current,
+}
+
+impl LookState {
+    fn name(self) -> &'static str {
+        match self {
+            LookState::Checking(_) => "checking",
+            LookState::Failed => "failed",
+            LookState::Newer => "newer",
+            LookState::Current => "current",
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // What the front end tells the engine
@@ -217,6 +240,13 @@ pub enum Act {
         #[serde(default)]
         tag: String,
     },
+    /// "Later" on the update notice, for the version it showed (Settings ST8.6).
+    UpdateLater {
+        #[serde(default)]
+        version: String,
+    },
+    /// "Check Now" in the About tab (Settings ST8.7).
+    CheckUpdateNow,
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -410,8 +440,12 @@ pub struct Pill {
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct UpdateNote {
     pub version: String,
+    /// This copy's own version.
+    pub current: String,
     /// The page to open for it. Always the same page, whatever was reported.
     pub url: String,
+    /// Show the update notice at the bottom of the open panel (Settings ST8.5, Shell MA18).
+    pub card: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -549,6 +583,8 @@ pub struct Snapshot {
     pub check_update: Option<String>,
     /// A newer version has been released.
     pub update: Option<UpdateNote>,
+    /// The state of the latest look, from the first "Check Now" on: "checking", "failed", "newer" or "current".
+    pub update_check: Option<&'static str>,
     pub settings: Settings,
     pub agents: AgentsView,
 }
@@ -572,7 +608,7 @@ pub struct Config {
     /// "live" (the real thing), "samples" (the real thing plus made-up sessions) or "demo" (made-up sessions only,
     /// nothing read or written).
     pub mode: String,
-    /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy", "solo", "empty" or "setup-" and a step name.
+    /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy", "solo", "empty", "update" or "setup-" and a step name.
     pub demo: String,
     /// Open the panel once at the start. The app asks for this when a person started it.
     pub greet: bool,
@@ -623,6 +659,12 @@ pub struct Engine {
     update_next: Option<Instant>,
     /// The newer version that was found.
     update: Option<String>,
+    /// When the latest look went out, until its answer came (Settings ST8.2).
+    update_out: Option<Instant>,
+    /// "Check Now" asked for a look that goes out with the next snapshot.
+    update_by_hand: bool,
+    /// The state of the latest look, from the first "Check Now" on.
+    update_check: Option<LookState>,
     /// A person started this copy (`greet`), so setup may run in it (PN14.1).
     greeted: bool,
     /// The setup step, as a place in `SETUP_STEPS`, while setup runs. Kept in memory only.
@@ -673,10 +715,15 @@ impl Engine {
                     store
                 }
                 "empty" => Store::default(),
+                // The sessions of "calm", with a made-up newer version known (Settings ST8.8).
+                "update" => demo_store_calm(now),
                 _ => demo_store(now),
             };
             // A demo reads and writes nothing, so any folder will do for its home.
             let mut engine = Self::with(false, paths::real_home().unwrap_or_default(), Settings::default(), store, None, now);
+            if config.demo == "update" {
+                engine.update = Some(update::made_up_newer(env!("CARGO_PKG_VERSION")));
+            }
             if let Some(step) = config.demo.strip_prefix("setup-").and_then(|n| SETUP_STEPS.iter().position(|s| *s == n)) {
                 engine.show_setup_picture(step, now);
             }
@@ -750,6 +797,9 @@ impl Engine {
             looks_for_updates: false,
             update_next: None,
             update: None,
+            update_out: None,
+            update_by_hand: false,
+            update_check: None,
             greeted: false,
             setup: None,
             tour: None,
@@ -1382,7 +1432,9 @@ impl Engine {
                 }
                 _ => {}
             },
-            Act::SetSettings { settings } => {
+            Act::SetSettings { mut settings } => {
+                // The version put off with "Later" is the engine's to change, not the window's (ST1.5).
+                settings.update_skipped = self.settings.update_skipped.clone();
                 if *settings != self.settings {
                     self.settings = *settings;
                     self.save_settings();
@@ -1437,10 +1489,36 @@ impl Engine {
             }
             Act::ClearSamples => self.store.clear_samples(),
             Act::LatestRelease { tag } => {
+                self.update_out = None;
                 // No answer leaves what is known as it is, and is asked for again sooner.
                 if !tag.is_empty() {
                     self.update = update::newer(&tag, env!("CARGO_PKG_VERSION"));
                     self.update_next = Some(now + UPDATE_EVERY);
+                }
+                // Every answer, late ones too, says how the latest look went, once one was asked for by hand.
+                if self.update_check.is_some() {
+                    self.update_check = Some(match (tag.is_empty(), self.update.is_some()) {
+                        (true, _) => LookState::Failed,
+                        (false, true) => LookState::Newer,
+                        (false, false) => LookState::Current,
+                    });
+                }
+            }
+            Act::UpdateLater { version } => {
+                if self.update.as_deref() == Some(version.as_str()) {
+                    self.settings.update_skipped = version;
+                    self.save_settings();
+                }
+            }
+            Act::CheckUpdateNow => {
+                // Only a copy a person started looks; a press while checking does nothing.
+                if !(self.live && self.looks_for_updates) || matches!(self.update_check, Some(LookState::Checking(_))) {
+                    return;
+                }
+                self.update_check = Some(LookState::Checking(now));
+                // A look already out serves this press too.
+                if !self.look_out(now) {
+                    self.update_by_hand = true;
                 }
             }
         }
@@ -1515,14 +1593,57 @@ impl Engine {
         self.live && self.looks_for_updates && self.settings.check_for_updates
     }
 
-    /// The address to ask for the latest release, when it is time. Asking counts as done for an
-    /// hour; an answer puts the next time a day away.
-    fn update_check_due(&mut self, now: Instant) -> Option<String> {
-        if !self.may_look_for_updates() || self.update_next.is_some_and(|t| now < t) {
+    /// A look asked for in the last 30 seconds still has no answer.
+    fn look_out(&self, now: Instant) -> bool {
+        self.update_out.is_some_and(|t| now.saturating_duration_since(t) < LOOK_WAIT)
+    }
+
+    /// When the day's look is next due: never while another look is out.
+    fn daily_look_at(&self, now: Instant) -> Option<Instant> {
+        if !self.may_look_for_updates() {
             return None;
         }
-        self.update_next = Some(now + UPDATE_RETRY);
+        let due = self.update_next.unwrap_or(now);
+        Some(match self.update_out.filter(|_| self.look_out(now)) {
+            Some(out) => due.max(out + LOOK_WAIT),
+            None => due,
+        })
+    }
+
+    /// The address to ask for the latest release, when it is time or "Check Now" asked. The day's
+    /// look counts as done for an hour; an answer puts it a day away. One look is out at a time.
+    fn update_check_due(&mut self, now: Instant) -> Option<String> {
+        let daily = self.daily_look_at(now).is_some_and(|t| now >= t);
+        let by_hand = std::mem::take(&mut self.update_by_hand);
+        if !(daily || by_hand) || self.look_out(now) {
+            return None;
+        }
+        if daily {
+            self.update_next = Some(now + UPDATE_RETRY);
+        }
+        self.update_out = Some(now);
         Some(update::LATEST.to_string())
+    }
+
+    /// The state of the latest look, which fails when 30 seconds pass with no answer.
+    fn look_state(&mut self, now: Instant) -> Option<&'static str> {
+        if let Some(LookState::Checking(since)) = self.update_check {
+            if now.saturating_duration_since(since) >= LOOK_WAIT {
+                self.update_check = Some(LookState::Failed);
+            }
+        }
+        self.update_check.map(LookState::name)
+    }
+
+    /// What the snapshot says of a newer version: always while one is known, with the notice
+    /// when nothing stands in its way (Settings ST8.5).
+    fn update_note(&self) -> Option<UpdateNote> {
+        let version = self.update.clone()?;
+        let card = self.settings.check_for_updates
+            && update::past(&version, &self.settings.update_skipped)
+            && !self.setup_running()
+            && !self.store.sessions.iter().any(|s| s.pending.is_some());
+        Some(UpdateNote { version, current: env!("CARGO_PKG_VERSION").to_string(), url: update::PAGE.to_string(), card })
     }
 
     fn has_content(&self) -> bool {
@@ -1666,8 +1787,11 @@ impl Engine {
         if self.live {
             at(remaining(self.last_hook_check.unwrap_or(now) + HOOK_CHECK, now));
         }
-        if self.may_look_for_updates() {
-            at(remaining(self.update_next.unwrap_or(now), now));
+        if let Some(t) = self.daily_look_at(now) {
+            at(remaining(t, now));
+        }
+        if let Some(LookState::Checking(since)) = self.update_check {
+            at(remaining(since + LOOK_WAIT, now));
         }
         if self.settings.hide_when_idle && !self.open {
             if let Some(q) = self.quiet_since.filter(|q| now.saturating_duration_since(*q) < IDLE_HIDE) {
@@ -2082,6 +2206,8 @@ impl Engine {
     fn snapshot(&mut self, now: Instant) -> Snapshot {
         self.assign_tints();
         let check_update = self.update_check_due(now);
+        let update_check = self.look_state(now);
+        let update_note = self.update_note();
         let hidden = self.hidden(now);
         let pill = self.pill(now);
         let (pill_w, pill_h, middle_w) = self.pill_size(hidden);
@@ -2130,8 +2256,8 @@ impl Engine {
             quit: self.quit,
             show_settings: std::mem::take(&mut self.show_settings),
             check_update,
-            // Switched off, it says nothing, whatever it learned before.
-            update: self.update.clone().filter(|_| self.settings.check_for_updates).map(|version| UpdateNote { version, url: update::PAGE.to_string() }),
+            update: update_note,
+            update_check,
             settings: self.settings.clone(),
             agents: self.agents_view(),
         }
@@ -2324,14 +2450,15 @@ mod tests {
         e.looks_for_updates = true;
         assert_eq!(e.snapshot(now).update, None);
         e.act(Act::LatestRelease { tag: "v99.0.0".into() }, now);
-        assert_eq!(e.snapshot(now).update, Some(UpdateNote { version: "99.0.0".into(), url: update::PAGE.into() }));
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        assert_eq!(e.snapshot(now).update, Some(UpdateNote { version: "99.0.0".into(), current, url: update::PAGE.into(), card: true }));
         // No answer later on does not take the news away.
         e.act(Act::LatestRelease { tag: String::new() }, now);
         assert!(e.snapshot(now).update.is_some());
-        // Switched off: nothing is shown and nothing is asked.
+        // Switched off: no notice and nothing asked; About still names what is known (ST8.5).
         e.settings.check_for_updates = false;
         let snap = e.snapshot(now + UPDATE_EVERY * 2);
-        assert_eq!((snap.update, snap.check_update), (None, None));
+        assert_eq!((snap.update.map(|u| (u.version, u.card)), snap.check_update), (Some(("99.0.0".into(), false)), None));
         e.settings.check_for_updates = true;
         // The same version, an older one, or something that is no version: no news.
         for tag in [format!("v{}", env!("CARGO_PKG_VERSION")), "v0.0.1".to_string(), "https://evil.example/x".to_string(), "v99.0.0-beta".to_string()] {
@@ -4079,5 +4206,298 @@ mod setup_tests {
             assert_eq!(got, [("claude", "missing"), ("codex", "missing")], "{a:?}");
             assert!(agents.iter().all(|r| r.note.is_none()), "{a:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+    use crate::proto::Envelope;
+    use serde_json::json;
+    use std::path::Path;
+
+    const CURRENT: &str = env!("CARGO_PKG_VERSION");
+    const WAIT: Duration = Duration::from_secs(30);
+
+    fn home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("code-alert-update-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn onboarded(home: &Path, skipped: &str) {
+        Settings { onboarded: true, update_skipped: skipped.into(), ..Default::default() }.save(&paths::settings_path(home));
+    }
+
+    /// A live engine over `home` as `start` makes it: by a person (`greet`, so it looks) or not.
+    fn live(home: &Path, person: bool, now: Instant) -> Engine {
+        let settings = Settings::load(&paths::settings_path(home));
+        let mut e = Engine::with(true, home.to_path_buf(), settings, Store::default(), None, now);
+        e.refresh_statuses(now);
+        if person {
+            e.greet(now);
+            e.looks_for_updates = true;
+        }
+        e
+    }
+
+    /// A person's live engine that already took its first look and was told of `tag`.
+    fn told(tag_: &str, skipped: &str, now: Instant) -> Engine {
+        let h = home(tag_);
+        onboarded(&h, skipped);
+        let mut e = live(&h, true, now);
+        assert!(e.update(Input::default(), now).check_update.is_some());
+        act(&mut e, Act::LatestRelease { tag: tag_.into() }, now);
+        e
+    }
+
+    fn act(e: &mut Engine, a: Act, now: Instant) -> Snapshot {
+        e.update(Input { actions: vec![a], ..Default::default() }, now)
+    }
+
+    fn approval(store: &mut Store, session: &str, now: Instant) {
+        let payload = json!({"session_id": session, "tool_name": "Bash", "tool_input": {"command": "ls"}});
+        let env = Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx: Default::default(), wait: true };
+        store.apply(&env, 7, &Settings::default(), now);
+    }
+
+    fn card(snap: &Snapshot) -> Option<bool> {
+        snap.update.as_ref().map(|u| u.card)
+    }
+
+    #[test]
+    fn news_carries_both_versions_the_fixed_page_and_the_notice() {
+        let now = Instant::now();
+        let h = home("news");
+        onboarded(&h, "");
+        let mut e = live(&h, true, now);
+        assert!(act(&mut e, Act::Toggle, now).check_update.is_some(), "the first look");
+        assert!(!e.open, "closed before the news comes");
+        let later = now + Duration::from_secs(10);
+        let snap = act(&mut e, Act::LatestRelease { tag: "v99.0.0".into() }, later);
+        assert_eq!(snap.update, Some(UpdateNote { version: "99.0.0".into(), current: CURRENT.into(), url: update::PAGE.into(), card: true }));
+        assert!(snap.sounds.is_empty(), "no sound for news");
+        assert!(!snap.has_content, "the notice alone is nothing to open for");
+        assert!(!snap.open, "the panel does not open for it");
+    }
+
+    #[test]
+    fn the_notice_gives_way_and_about_keeps_the_news() {
+        let now = Instant::now();
+        // The switch off.
+        let mut e = told("99.0.0", "", now);
+        let mut s = e.settings.clone();
+        s.check_for_updates = false;
+        let snap = act(&mut e, Act::SetSettings { settings: Box::new(s) }, now);
+        assert_eq!(card(&snap), Some(false), "switched off: About still names it");
+        // A real request waiting on a card.
+        let mut e = told("99.0.0", "", now);
+        approval(&mut e.store, "s1", now);
+        assert_eq!(card(&e.update(Input::default(), now)), Some(false));
+        // A sample request.
+        let mut e = told("99.0.0", "", now);
+        e.store.show_samples(demo_store(now));
+        assert!(e.store.sessions.iter().any(|s| s.sample && s.pending.is_some()));
+        assert_eq!(card(&e.update(Input::default(), now)), Some(false));
+        // Setup running.
+        let mut e = told("99.0.0", "", now);
+        act(&mut e, Act::SetupAgain, now);
+        assert!(e.setup_running());
+        assert_eq!(card(&e.update(Input::default(), now)), Some(false));
+        act(&mut e, Act::SetupSkip, now);
+        assert_eq!(card(&e.update(Input::default(), now)), Some(true), "back once setup ends");
+    }
+
+    #[test]
+    fn later_is_saved_for_that_version_and_kept_across_a_quit() {
+        let now = Instant::now();
+        let mut e = told("99.0.0", "", now);
+        let snap = act(&mut e, Act::UpdateLater { version: "99.0.0".into() }, now);
+        assert_eq!(card(&snap), Some(false));
+        assert_eq!(snap.update.as_ref().unwrap().version, "99.0.0", "About still names it");
+        let saved = Settings::load(&paths::settings_path(&e.home));
+        assert_eq!(saved.update_skipped, "99.0.0");
+        // A new run on the same home that learns of the same version shows no notice.
+        let mut again = live(&e.home.clone(), true, now);
+        again.update(Input::default(), now);
+        let snap = act(&mut again, Act::LatestRelease { tag: "v99.0.0".into() }, now);
+        assert_eq!(card(&snap), Some(false));
+        // A still newer one is shown again.
+        let snap = act(&mut again, Act::LatestRelease { tag: "v99.0.1".into() }, now);
+        assert_eq!(card(&snap), Some(true));
+    }
+
+    #[test]
+    fn later_for_another_version_or_with_no_news_does_nothing() {
+        let now = Instant::now();
+        let mut e = told("99.0.0", "", now);
+        let snap = act(&mut e, Act::UpdateLater { version: "98.0.0".into() }, now);
+        assert_eq!(card(&snap), Some(true));
+        assert_eq!(e.settings.update_skipped, "");
+        assert!(!paths::settings_path(&e.home).exists() || Settings::load(&paths::settings_path(&e.home)).update_skipped.is_empty());
+        let h = home("later-nothing");
+        onboarded(&h, "");
+        let mut e = live(&h, true, now);
+        let snap = act(&mut e, Act::UpdateLater { version: "99.0.0".into() }, now);
+        assert_eq!(snap.update, None);
+        assert_eq!(e.settings.update_skipped, "");
+        assert_eq!(Settings::load(&paths::settings_path(&h)).update_skipped, "");
+    }
+
+    #[test]
+    fn the_skipped_version_hides_it_and_older_ones_only() {
+        let now = Instant::now();
+        for (known, skipped, shown) in [
+            ("99.3.0", "99.3.0", false),
+            ("99.2.0", "99.3.0", false),
+            ("99.3", "99.3.0", false),
+            ("99.3.0", "99.3", false),
+            ("99.3.1", "99.3.0", true),
+            ("99.3.0", "", true),
+            ("99.3.0", "junk", true),
+        ] {
+            let mut e = told(known, skipped, now);
+            assert_eq!(card(&e.update(Input::default(), now)), Some(shown), "{known} after {skipped:?}");
+        }
+    }
+
+    #[test]
+    fn the_settings_window_cannot_change_the_skipped_version() {
+        let now = Instant::now();
+        let mut e = told("99.0.0", "98.0.0", now);
+        let mut s = e.settings.clone();
+        s.update_skipped = "99.0.0".into();
+        act(&mut e, Act::SetSettings { settings: Box::new(s.clone()) }, now);
+        assert_eq!(e.settings.update_skipped, "98.0.0");
+        // The rest of what it sent is taken.
+        s.volume = 0.2;
+        act(&mut e, Act::SetSettings { settings: Box::new(s) }, now);
+        assert_eq!((e.settings.update_skipped.as_str(), e.settings.volume), ("98.0.0", 0.2));
+        assert_eq!(Settings::load(&paths::settings_path(&e.home)).update_skipped, "98.0.0");
+    }
+
+    #[test]
+    fn check_now_asks_at_once_also_with_the_switch_off() {
+        let now = Instant::now();
+        let h = home("now-off");
+        Settings { onboarded: true, check_for_updates: false, ..Default::default() }.save(&paths::settings_path(&h));
+        let mut e = live(&h, true, now);
+        let snap = e.update(Input::default(), now);
+        assert_eq!((snap.check_update, snap.update_check), (None, None), "nothing before it");
+        let snap = act(&mut e, Act::CheckUpdateNow, now);
+        assert_eq!(snap.check_update.as_deref(), Some(update::LATEST));
+        assert_eq!(snap.update_check, Some("checking"));
+        let later = now + Duration::from_secs(1);
+        assert_eq!(e.update(Input::default(), later).check_update, None, "asked once");
+        let snap = act(&mut e, Act::LatestRelease { tag: "v99.0.0".into() }, later);
+        assert_eq!(snap.update_check, Some("newer"));
+        assert_eq!(card(&snap), Some(false), "the switch is off: About names it, no notice");
+    }
+
+    #[test]
+    fn check_now_does_nothing_where_nobody_started_the_copy() {
+        let now = Instant::now();
+        let config = Config { mode: "demo".into(), demo: "calm".into(), greet: false };
+        let mut demo = Engine::start(&config, Arc::new(|| {})).unwrap();
+        let mut recording = live(&home("now-recording"), false, now);
+        let mut not_live = Engine::with(false, home("now-notlive"), Settings::default(), Store::default(), None, now);
+        not_live.looks_for_updates = true;
+        for e in [&mut demo, &mut recording, &mut not_live] {
+            let snap = act(e, Act::CheckUpdateNow, now);
+            assert_eq!((snap.check_update, snap.update_check), (None, None));
+        }
+    }
+
+    #[test]
+    fn the_state_of_a_look_follows_each_answer() {
+        let now = Instant::now();
+        let h = home("states");
+        onboarded(&h, "");
+        let mut e = live(&h, true, now);
+        e.update(Input::default(), now);
+        act(&mut e, Act::LatestRelease { tag: String::new() }, now);
+        let mut t = now + Duration::from_secs(1);
+        for (tag, state) in [
+            (String::new(), "failed"),
+            ("v99.0.0".to_string(), "newer"),
+            (format!("v{CURRENT}"), "current"),
+            ("v0.0.1".to_string(), "current"),
+            ("nightly".to_string(), "current"),
+        ] {
+            assert_eq!(act(&mut e, Act::CheckUpdateNow, t).update_check, Some("checking"), "{tag:?}");
+            t += Duration::from_secs(1);
+            assert_eq!(act(&mut e, Act::LatestRelease { tag: tag.clone() }, t).update_check, Some(state), "{tag:?}");
+            t += Duration::from_secs(1);
+        }
+    }
+
+    #[test]
+    fn a_look_with_no_answer_fails_after_thirty_seconds_and_a_late_answer_still_counts() {
+        let now = Instant::now();
+        let mut e = told("99.0.0", "", now);
+        let t = now + Duration::from_secs(5);
+        act(&mut e, Act::CheckUpdateNow, t);
+        let snap = e.update(Input::default(), t + Duration::from_secs(10));
+        assert_eq!(snap.update_check, Some("checking"));
+        assert!(snap.next_wake_ms.is_some_and(|ms| ms <= 20_000), "wakes for the end of the wait: {:?}", snap.next_wake_ms);
+        let snap = e.update(Input::default(), t + WAIT);
+        assert_eq!(snap.update_check, Some("failed"));
+        assert_eq!(snap.update.as_ref().map(|u| u.version.as_str()), Some("99.0.0"), "a failed look takes away no news");
+        let snap = act(&mut e, Act::LatestRelease { tag: format!("v{CURRENT}") }, t + WAIT + Duration::from_secs(5));
+        assert_eq!(snap.update_check, Some("current"), "the late answer sets it");
+        assert_eq!(snap.update, None);
+        // A later daily answer sets it too.
+        let day = t + UPDATE_EVERY + Duration::from_secs(60);
+        assert!(e.update(Input::default(), day).check_update.is_some());
+        assert_eq!(act(&mut e, Act::LatestRelease { tag: "v99.1.0".into() }, day).update_check, Some("newer"));
+    }
+
+    #[test]
+    fn one_look_at_a_time_serves_both() {
+        let now = Instant::now();
+        let h = home("one-look");
+        onboarded(&h, "");
+        let mut e = live(&h, true, now);
+        assert!(e.update(Input::default(), now).check_update.is_some(), "the day's look");
+        let t = now + Duration::from_secs(5);
+        let snap = act(&mut e, Act::CheckUpdateNow, t);
+        assert_eq!((snap.check_update, snap.update_check), (None, Some("checking")));
+        // Pressed again while checking: nothing more.
+        let snap = act(&mut e, Act::CheckUpdateNow, t + Duration::from_secs(1));
+        assert_eq!((snap.check_update, snap.update_check), (None, Some("checking")));
+        let snap = act(&mut e, Act::LatestRelease { tag: "v99.0.0".into() }, t + Duration::from_secs(2));
+        assert_eq!(snap.update_check, Some("newer"));
+        assert_eq!(card(&snap), Some(true));
+        // The look is in: the next press asks again.
+        assert!(act(&mut e, Act::CheckUpdateNow, t + Duration::from_secs(3)).check_update.is_some());
+    }
+
+    #[test]
+    fn a_look_out_with_no_answer_for_thirty_seconds_no_longer_holds_back_check_now() {
+        let now = Instant::now();
+        let h = home("stale-look");
+        onboarded(&h, "");
+        let mut e = live(&h, true, now);
+        assert!(e.update(Input::default(), now).check_update.is_some());
+        let snap = act(&mut e, Act::CheckUpdateNow, now + WAIT + Duration::from_secs(1));
+        assert!(snap.check_update.is_some());
+    }
+
+    #[test]
+    fn the_update_picture_is_calm_with_a_made_up_newer_version_and_asks_nothing() {
+        let config = Config { mode: "demo".into(), demo: "update".into(), greet: false };
+        let mut e = Engine::start(&config, Arc::new(|| {})).unwrap();
+        let now = Instant::now();
+        let snap = e.update(Input::default(), now);
+        let calm = demo_store_calm(now);
+        assert_eq!(snap.sessions.len(), calm.sessions.len());
+        let note = snap.update.clone().expect("news");
+        assert!(note.card);
+        assert_eq!((note.current.as_str(), note.url.as_str()), (CURRENT, update::PAGE));
+        assert!(update::newer(&note.version, CURRENT).is_some(), "{} is newer", note.version);
+        assert_eq!(snap.check_update, None);
+        assert_eq!(act(&mut e, Act::CheckUpdateNow, now).check_update, None);
+        assert!(!e.live, "a demo reads and writes nothing");
     }
 }

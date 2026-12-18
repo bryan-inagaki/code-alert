@@ -156,6 +156,8 @@ struct OpenPanel: View {
     @State private var listHeight: CGFloat = 40
     @State private var titleHeight: CGFloat = 0
     @State private var footerHeight: CGFloat = 0
+    /// The update notice's height with its margins, while it shows (MA18.1).
+    @State private var noticeHeight: CGFloat = 0
 
     var body: some View {
         let s = model.snap
@@ -198,13 +200,24 @@ struct OpenPanel: View {
                 SetupFooter(model: model, setup: step)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0; report(step: true) }
             }
+            // Under the list and always in view: the list scrolls above it (MA18.1).
+            if let update = s.update, update.card {
+                UpdateNotice(model: model, update: update)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 12)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { noticeHeight = $0; report(step: step != nil) }
+                    .onDisappear { noticeHeight = 0; report(step: step != nil) }
+            }
         }
         .onChange(of: step == nil) { _, none in report(step: !none) }
     }
 
-    /// The height the list wants: its contents, and with a step showing, the step's title and bottom row.
+    /// The height the list wants: its contents, with a step showing the step's title and bottom row,
+    /// and the update notice with its margins.
     private func report(step: Bool) {
-        model.contentHeight = listHeight + (step ? titleHeight + footerHeight : 0)
+        let notice = model.snap.update?.card == true ? noticeHeight : 0
+        model.contentHeight = listHeight + (step ? titleHeight + footerHeight : 0) + notice
     }
 }
 
@@ -221,17 +234,6 @@ struct HeaderView: View {
                 .foregroundStyle(s.summary_need ? Ink.need : Ink.text)
                 .lineLimit(1)
             Spacer(minLength: 0)
-            if let update = s.update, let page = URL(string: update.url) {
-                // A newer version: said quietly, and one click from its page.
-                Button("\(update.version) available") { NSWorkspace.shared.open(page) }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(Ink.work)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .padding(.trailing, 6)
-                    .help("Open the download page for Code Alert \(update.version)")
-            }
             IconButton(symbol: s.settings.sounds_on ? "speaker.wave.2.fill" : "speaker.slash.fill", tip: s.settings.sounds_on ? "Sounds are on" : "Sounds are off", tint: s.settings.sounds_on ? nil : Ink.coral) {
                 model.send("toggle_sounds")
             }
@@ -285,6 +287,44 @@ struct IconButton: View {
         .onHover { hovered = $0 }
         .help(tip)
         .accessibilityLabel(tip)
+    }
+}
+
+/// A newer version is out (Shell MA18.2): where to get it, or put it off until a still newer one.
+/// It belongs to no session. Its buttons are drawn like the panel's others and take no keyboard.
+struct UpdateNotice: View {
+    @ObservedObject var model: AppModel
+    let update: UpdateNote
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(Ink.work)
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Update available")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Ink.text)
+                Text("Version \(update.version) · you have \(update.current)")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Ink.dim)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            Button("Later") { model.send(["t": "update_later", "version": update.version]) }
+                .buttonStyle(QuietButtonStyle())
+                .help("Hide this until a newer version comes out")
+            Button("Get it") {
+                if let page = URL(string: update.url) { NSWorkspace.shared.open(page) }
+            }
+            .buttonStyle(PillButtonStyle(fill: Ink.work, text: Ink.ink))
+            .help("Open the download page for Code Alert \(update.version)")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 9)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 11).fill(Ink.card))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Ink.work.opacity(0.35), lineWidth: 1))
     }
 }
 
