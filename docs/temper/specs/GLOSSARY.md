@@ -99,3 +99,11 @@ Each project term, defined once. A rule that needs more detail gives it where th
 - **Quiet hours:** a daily range of local time in which no moment plays a sound.
 - **Reminder:** the one extra sound for a request that has sat on its card for the setting `reminder_minutes`.
 - **Global shortcut:** a key combination that works from any app.
+
+## Setup
+
+- **Setup:** the five steps the panel walks a person through on a first launch, or when they ask for it again (Panel PN14).
+- **Step:** one of setup's five screens in the open panel: welcome, connect, sounds, behaviour, tour.
+- **Tour:** the last step, in which the engine moves one sample session through working, asking and done.
+- **Aside:** setup shown as one line above the list while a real request waits on a card.
+- **Kept:** an open panel that setup holds open because it was opened on purpose (Panel PN14.11).
