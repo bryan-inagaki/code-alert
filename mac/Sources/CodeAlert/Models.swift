@@ -160,6 +160,18 @@ struct UpdateNote: Codable, Equatable {
     var url: String
     /// Show the update notice at the bottom of the open panel (Shell MA18).
     var card: Bool
+    /// This copy can install it itself: the button reads "Install" (Settings ST8.9).
+    var install: Bool
+    /// "idle", "downloading", "ready" or "failed" (Settings ST8.12).
+    var state: String
+    /// How far the download is, 0 to 100, while downloading and the size is known.
+    var part: Int?
+}
+
+/// The word to have the updater read the feed at `url`, for the install `id` (Settings ST8.10).
+struct FetchUpdate: Codable, Equatable {
+    var url: String
+    var id: UInt64
 }
 
 struct EmptyState: Codable, Equatable {
@@ -308,6 +320,11 @@ struct Snapshot: Codable, Equatable {
     var update: UpdateNote?
     /// How the latest look went, from the first "Check Now" on: "checking", "failed", "newer" or "current".
     var update_check: String?
+    /// The updater's words, each for one snapshot only (Shell MA19.3).
+    var fetch_update: FetchUpdate?
+    var download_update: Bool
+    var cancel_update: Bool
+    var relaunch_update: Bool
     var settings: Settings
     var agents: AgentsView
 }

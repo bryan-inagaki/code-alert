@@ -84,6 +84,35 @@ private struct AgentsTab: View {
     @ObservedObject var model: AppModel
     @State private var confirmRemove = false
 
+    /// A version is being installed: Check Now is dimmed (Settings ST8.7).
+    private var installing: Bool {
+        let state = model.snap.update?.state
+        return state == "downloading" || state == "ready"
+    }
+
+    /// What the line naming a newer version offers (Shell MA18.4, Settings ST7.7): Install where this
+    /// copy can install it, the page otherwise, and while it installs, how far it is.
+    @ViewBuilder
+    private func newerVersion(_ update: UpdateNote, page: URL) -> some View {
+        switch update.state {
+        case "downloading":
+            Text(update.part.map { "Downloading… \($0)%" } ?? "Downloading…")
+        case "ready":
+            Text("Ready. Restarts when nothing is waiting on you.")
+            Button("Cancel") { model.send("update_cancel") }
+        case "failed":
+            Text("Couldn't install it. Use the download page.")
+            Button("Open the Download Page") { NSWorkspace.shared.open(page) }
+        default:
+            if update.install {
+                Button("Install") { model.send(["t": "update_install", "version": update.version]) }
+                    .help("Download Code Alert \(update.version) and restart into it")
+            } else {
+                Button("Open the Download Page") { NSWorkspace.shared.open(page) }
+            }
+        }
+    }
+
     var body: some View {
         let agents = model.snap.agents
         Form {
@@ -369,6 +398,35 @@ private struct AboutTab: View {
         }
     }
 
+    /// A version is being installed: Check Now is dimmed (Settings ST8.7).
+    private var installing: Bool {
+        let state = model.snap.update?.state
+        return state == "downloading" || state == "ready"
+    }
+
+    /// What the line naming a newer version offers (Shell MA18.4, Settings ST7.7): Install where this
+    /// copy can install it, the page otherwise, and while it installs, how far it is.
+    @ViewBuilder
+    private func newerVersion(_ update: UpdateNote, page: URL) -> some View {
+        switch update.state {
+        case "downloading":
+            Text(update.part.map { "Downloading… \($0)%" } ?? "Downloading…")
+        case "ready":
+            Text("Ready. Restarts when nothing is waiting on you.")
+            Button("Cancel") { model.send("update_cancel") }
+        case "failed":
+            Text("Couldn't install it. Use the download page.")
+            Button("Open the Download Page") { NSWorkspace.shared.open(page) }
+        default:
+            if update.install {
+                Button("Install") { model.send(["t": "update_install", "version": update.version]) }
+                    .help("Download Code Alert \(update.version) and restart into it")
+            } else {
+                Button("Open the Download Page") { NSWorkspace.shared.open(page) }
+            }
+        }
+    }
+
     var body: some View {
         let agents = model.snap.agents
         Form {
@@ -376,13 +434,13 @@ private struct AboutTab: View {
                 LabeledContent("Version", value: agents.version)
                 if let update = model.snap.update, let page = URL(string: update.url) {
                     LabeledContent("Version \(update.version) is available.") {
-                        Button("Open the Download Page") { NSWorkspace.shared.open(page) }
+                        newerVersion(update, page: page)
                     }
                 }
                 Switch(label: "Check for updates", help: "Asks GitHub once a day for the number of the latest version. Nothing about you or your work is sent.", value: model.binding(\.check_for_updates))
                 LabeledContent {
                     Button("Check Now") { model.send("check_update_now") }
-                        .disabled(model.snap.update_check == "checking")
+                        .disabled(model.snap.update_check == "checking" || installing)
                 } label: {
                     Text("Look for a newer version now")
                     if let said = checkSaid(model.snap.update_check, version: agents.version) {

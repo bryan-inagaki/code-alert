@@ -38,7 +38,8 @@ if arguments.contains("--help") || arguments.contains("-h") {
           code-alert                        run the panel
           code-alert --samples              run the panel with made-up sessions
           code-alert --screenshot FILE      save a picture of the open panel with sample sessions, then exit
-                     [--demo asks|cut|calm|busy|solo|empty|update]  which sample sessions
+                     [--demo asks|cut|calm|busy|solo|empty|update|update-installing|update-failed]
+                                               which sample sessions
                      [--demo setup-welcome|setup-connect|setup-sounds|setup-behaviour|setup-tour]
                                                a step of setup
                      [--closed]                the pill instead of the open panel
@@ -107,13 +108,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .live:
             let model = AppModel()
             AppModel.shared = model
+            // Started by a person: the one copy with an updater, worked out right after the first
+            // snapshot (Shell MA19.2). Pictures, recordings and demos never make one.
+            let updater = Updater(model: model)
+            model.updater = updater
+            updater.start()
             NSApp.mainMenu = standardMenu()
             controller = PanelController(model: model)
             // For automated smoke tests: leave by itself after the given number of seconds.
             if let seconds = ProcessInfo.processInfo.environment["CODE_ALERT_EXIT_AFTER"].flatMap(Double.init) {
                 DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
                     ca_stop()
-                    exit(0)
+                    // Through the usual quit, so an install under way is ended first (MA19.5).
+                    NSApp.terminate(nil)
                 }
             }
             #if DEBUG
@@ -140,6 +147,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .settingsShot(let file):
             Shots.settings(to: file, tab: argument("--tab") ?? "agents")
         }
+    }
+
+    /// Every quit but the engine's word to relaunch ends an install under way first, so that the
+    /// copy that starts next is this one (Shell MA19.5, Settings ST8.13). Sparkle is given a moment
+    /// to tell its installer before the app is gone.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard AppModel.shared?.updater?.endForQuit() == true else { return .terminateNow }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
