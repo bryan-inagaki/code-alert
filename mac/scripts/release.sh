@@ -79,7 +79,9 @@ check_app "$APP" "$APP"
 # checked: unpacked into the scratch folder, put through the same checks, and compared by its
 # signature's hash (Settings ST8.15).
 mkdir "$WORK/unzipped"
-ditto -x -k "$ZIP" "$WORK/unzipped" 2>/dev/null || fail "$ZIP could not be unpacked."
+# Unpacked with plain unzip, not ditto: it is the stricter reader. A zip that holds "._name" files
+# passes ditto, which folds them away, and then fails on a Mac whose unpacker keeps them.
+unzip -q "$ZIP" -d "$WORK/unzipped" 2>/dev/null || fail "$ZIP could not be unpacked."
 [ -d "$WORK/unzipped/Code Alert.app" ] || fail "$ZIP does not hold Code Alert.app."
 [ "$(find "$WORK/unzipped" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1 ] \
   || fail "$ZIP holds more than Code Alert.app."
