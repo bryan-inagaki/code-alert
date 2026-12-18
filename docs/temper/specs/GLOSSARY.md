@@ -107,3 +107,9 @@ Each project term, defined once. A rule that needs more detail gives it where th
 - **Tour:** the last step, in which the engine moves one sample session through working, asking and done.
 - **Aside:** setup shown as one line above the list while a real request waits on a card.
 - **Kept:** an open panel that setup holds open because it was opened on purpose (Panel PN14.11).
+
+## Updates
+
+- **Look:** one request for the number of the latest released version (Settings ST8).
+- **News:** a newer version that is known, until an answer says otherwise.
+- **Update notice:** the box at the bottom of the open panel that names a newer version, with `Later` and `Get it`. It is not a card.
