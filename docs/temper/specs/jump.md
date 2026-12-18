@@ -32,7 +32,7 @@
   - the Jump shortcut, which goes to the first session in the list and does nothing when the list is empty;
   - "Decide in the terminal" on a card (see "Approvals"), after the request has been handed back.
 - **JP3.2 Marks the session as seen.** A jump marks the session as seen, so a finished turn no longer counts as unread. This happens even when nothing is known about where the session runs.
-- **JP3.3 Closes the panel.** A jump closes the panel and counts as the person having dismissed it.
+- **JP3.3 Closes the panel.** A jump closes the panel and counts as the person having dismissed it. The one exception is a jump to the setup tour's session, which leaves the panel open (Panel PN14.11).
 - **JP3.4 Nothing known.** When JP4 to JP6 give no steps, the jump runs nothing. A session with no bundle id, no multiplexer pane and no T3 Code mark has no steps. JP3.2 and JP3.3 still apply.
 - **JP3.5 Only for a real session in a running app.** Nothing is run when the app was started to make a picture. Nothing is run for a sample session (see "Approvals") either: the place it carries is made up. A jump to one still does everything in JP3.2.
 - **JP3.6 Does not hold up the panel.** Every step runs as a separate program with no input, and its output is thrown away. A step that fails, or whose program is not installed, is skipped without a message and the remaining steps still run. Steps other than Rex's (JP5) are started in the order given without waiting for the one before to end.

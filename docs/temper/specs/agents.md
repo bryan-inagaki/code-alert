@@ -186,7 +186,7 @@ Disconnecting an agent means taking the app's hook entries out of its target.
 ## AG11. When hooks are written
 
 - **AG11.1 Never by itself at first.** Starting the app writes the launcher (AG3.4) and reads each agent's status. It adds no hook entry to any agent. Entries are first added only when the person asks.
-- **AG11.2 The offer in the panel.** While the person has neither set up agents nor declined, and at least one agent has the status `missing`, the panel offers to connect the agents and names them. "Connect them" connects every detected agent. "Not now" connects nothing. Either choice ends the offer for good, as does connecting one agent from Settings.
+- **AG11.2 In setup.** The guided setup (Panel PN14) has a step that lists every detected agent with its status and connects one or all of them at the person's word, as Settings does (AG11.3). Connecting an agent, there or from Settings, does not end setup.
 - **AG11.3 From Settings.** A row's button depends on its status: `missing` has "Connect"; `installed` has "Disconnect"; `partial` has "Repair" and "Disconnect"; `broken` has "Try Again". "Connect", "Repair" and "Try Again" all connect that agent. "Connect All" connects every detected agent.
 - **AG11.4 Notes.** After a connect the row says `Connected. Restart sessions that are already running so they pick it up.` when something was written, `Already connected.` when nothing was, or the error. After a disconnect it says `Disconnected.` or the error.
 - **AG11.5 Managed agents.** An agent is managed from the time a connect of it succeeds until a disconnect of it succeeds or everything is removed. A disconnect that fails leaves it managed. The list of managed agents is kept in the preferences.

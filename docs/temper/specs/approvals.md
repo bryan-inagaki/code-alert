@@ -1,6 +1,6 @@
 # Approvals
 
-**Owns:** how a held request is shown, answered and tied to the agent that asked; sample sessions; remembered rules. **Paths:** `app/src/engine.rs`, `app/src/model.rs`, `app/src/respond.rs`, `mac/Sources/CodeAlert/Cards.swift`
+**Owns:** how a held request is shown, answered and tied to the agent that asked; sample sessions; remembered rules. **Paths:** `app/src/respond.rs`, `mac/Sources/CodeAlert/Cards.swift`. The guards on an answer are in engine.rs and model.rs, files that Panel and Sessions own; a change to either is checked against this spec too.
 
 ## AP0. As built
 
@@ -43,7 +43,7 @@ An agent's hook runs the bridge helper, which connects to the app over a local s
 - **AP3.1 Marked.** Every sample session is marked as a sample however it was added, from Settings or from the `--samples` launch option, and its row shows the word "Sample". The mark, not the key, is what makes a session a sample.
 - **AP3.2 Never sent.** Nothing is ever sent to an agent on behalf of a sample session, whether it is answered, removed, or released because its turn moved on. Answering a sample card clears the card.
 - **AP3.3 Kept apart.** An event from a real connection never matches or changes a sample session, even when the connection numbers or the keys are equal. A real session is never treated as a sample.
-- **AP3.4 Show and clear.** "Show samples" adds or refreshes the sample sessions and removes no real session. "Clear samples" removes the sample sessions and nothing else.
+- **AP3.4 Show and clear.** "Show samples" adds or refreshes the sample sessions and removes no real session. "Clear samples" removes the sample sessions and nothing else. The session of the setup tour (Panel PN14.7) is a sample session under every rule of this section; when it is removed by either, the tour shows its last part.
 
 ## AP4. Always allow
 

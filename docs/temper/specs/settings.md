@@ -24,7 +24,7 @@
 
 | Name in the file | Default | Offered values | What it does |
 |---|---|---|---|
-| `onboarded` | `false` | set by the app | The first-run offer to connect agents was taken or skipped. See "Agents and hooks". |
+| `onboarded` | `false` | set by the app | The guided setup was finished or skipped. See Panel PN14. |
 | `expand_on_hover` | `true` | on, off | Expand on hover: the panel opens when the pointer rests on the pill. |
 | `hover_delay` | `0.15` | 0 to 1 second, in steps of 0.05 | How long the pointer must rest before the panel opens. Offered only while `expand_on_hover` is on. |
 | `collapse_on_leave` | `true` | on, off | The panel closes when the pointer leaves it. |
@@ -65,7 +65,7 @@
 
 ## ST3. Sounds and moments
 
-- **ST3.1 Moments.** A moment is a kind of event a sound can be chosen for. There are eight. What makes each one happen in a session belongs to "Sessions".
+- **ST3.1 Moments.** A moment is a kind of event a sound can be chosen for. There are nine. What makes each one happen in a session belongs to "Sessions".
 
 | Moment | Shown as | When | Default sound |
 |---|---|---|---|
@@ -84,6 +84,13 @@
 - **ST3.4 Finding a sound by name.** A name is looked up among the app's own sounds first, then as a file of ST3.3. An empty name, `Off`, a name containing `/` or `..`, and a name for which no file exists give no sound. The person cannot choose a sound file of their own: a name never leads outside the app's own sounds and `/System/Library/Sounds`.
 - **ST3.5 Sound files.** Every file in `app/assets/sounds` is a WAV file with one channel, 16 bits and 44,100 samples a second. Each starts with at least 80 ms of silence and ends with at least 300 ms of silence, so a player that garbles the first instant or drops the last one does not clip the sound.
 - **ST3.6 The recipe.** `python3 scripts/make-sounds.py FOLDER`, run from `app`, computes all six sounds and writes them to FOLDER with that silence at both ends. The files in `app/assets/sounds` are the ones the app plays.
+- **ST3.7 What each of the app's sounds means.** One sentence per sound, kept with the sound in `OWN_SOUNDS` and shown in setup (Panel PN14.6):
+  - `Knock knock`: `Two knocks that go up and stay up: something is waiting for you.`
+  - `Done`: `A light touch that settles down: the turn is finished.`
+  - `Big finish`: `Three chords that come home: a long task is finished.`
+  - `Alarm chord`: `A rough chord that does not resolve: something broke.`
+  - `Wave`: `A swell into an open chord: the agent is tidying its memory.`
+  - `Hello`: `Three light steps up: Code Alert has started.`
 
 ## ST4. Playing a sound
 
@@ -96,7 +103,7 @@
 
 ## ST5. Reminders
 
-- **ST5.1 When.** With `reminder_minutes` above 0, a request that has been on its session's card for at least that many minutes plays the `reminder` moment. The time counts from when the request took the card, so a request queued behind another starts counting when its turn comes.
+- **ST5.1 When.** With `reminder_minutes` above 0, a request that has been on its session's card for at least that many minutes plays the `reminder` moment. The request of the setup tour (Panel PN14.7) never does. The time counts from when the request took the card, so a request queued behind another starts counting when its turn comes.
 - **ST5.2 Once per request.** A request is reminded about once. There is no repeat, however long it goes on waiting.
 - **ST5.3 Checked each second.** Waiting requests are checked at most once a second. Several requests that come due in the same check play one sound.
 - **ST5.4 Same rules as any moment.** The reminder is held back by everything in ST4.1. A request whose reminder was held back that way still counts as reminded.
@@ -120,13 +127,13 @@
 
 ## ST7. The Settings window
 
-- **ST7.1 Opening.** "Settings" in the menu bar item's menu, the settings button in the open panel and "Choose…" on the first-run card each open the window, titled "Code Alert Settings". Opening it makes Code Alert the active app and reads each agent's connection status afresh. One window exists at a time; opening it again brings it forward.
+- **ST7.1 Opening.** "Settings" in the menu bar item's menu and the settings button in the open panel each open the window, titled "Code Alert Settings". Opening it makes Code Alert the active app and reads each agent's connection status afresh. One window exists at a time; opening it again brings it forward.
 - **ST7.2 At once.** Every change takes effect and is saved at once (ST1.4, ST1.5). There is no Save or Cancel.
 - **ST7.3 Agents tab.** Lists the supported agents found on this Mac with their connection status, and offers Connect, Disconnect, Repair or Try Again for each, "Connect All", and "Remove Everything Code Alert Added…", which asks first. Holds the `auto_repair`, `native_approvals` and `cursor_answers` switches. See "Agents and hooks". This is the tab the window opens on.
 - **ST7.4 Panel tab.** Holds `max_width`, `max_height`, `text_size`; `expand_on_hover`, `hover_delay`, `collapse_on_leave`, `expand_for_attention`, `expand_when_done`, `done_dwell`, `smart_suppression`, `hide_when_idle`; `click_to_jump`, `title_project`, `model_tag`, `show_subagents`, `idle_cleanup_minutes`; `notch_width_adjust` and `notch_height_adjust`.
 - **ST7.5 Sounds tab.** Holds `sounds_on` and `volume`; one row per moment with a list to choose from (`Off`, the app's own sounds, the Mac's sounds) and a play button (ST4.5); `quiet_hours` with `quiet_from` and `quiet_until`; and `reminder_minutes`, `long_task_minutes` and `stall_minutes`.
 - **ST7.6 Shortcuts tab.** Holds the `shortcuts_on` switch and lists the four shortcuts of ST6.1. The keys cannot be changed.
-- **ST7.7 About tab.** Shows the version; when a newer one is known (ST8.4), a line naming it with a button that opens its page; the `check_for_updates` switch; and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".
+- **ST7.7 About tab.** Offers "Show Setup Again", which sends `setup_again` (Panel PN14.9). Shows the version; when a newer one is known (ST8.4), a line naming it with a button that opens its page; the `check_for_updates` switch; and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".
 
 ## ST8. Updates
 
