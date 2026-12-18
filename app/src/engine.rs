@@ -4441,6 +4441,12 @@ mod update_tests {
         let snap = e.update(Input::default(), t + Duration::from_secs(10));
         assert_eq!(snap.update_check, Some("checking"));
         assert!(snap.next_wake_ms.is_some_and(|ms| ms <= 20_000), "wakes for the end of the wait: {:?}", snap.next_wake_ms);
+        // Near the end, with the panel closed and nothing else due, only the end of the wait is
+        // left to wake for: the hook check is a full 20 seconds away again.
+        let snap = e.update(Input::default(), t + Duration::from_secs(25));
+        assert_eq!(snap.update_check, Some("checking"));
+        let ms = snap.next_wake_ms.expect("a wake for the end of the wait");
+        assert!(ms > 0 && ms <= 5_000, "wakes for the end of the wait: {ms}");
         let snap = e.update(Input::default(), t + WAIT);
         assert_eq!(snap.update_check, Some("failed"));
         assert_eq!(snap.update.as_ref().map(|u| u.version.as_str()), Some("99.0.0"), "a failed look takes away no news");
@@ -4451,6 +4457,32 @@ mod update_tests {
         let day = t + UPDATE_EVERY + Duration::from_secs(60);
         assert!(e.update(Input::default(), day).check_update.is_some());
         assert_eq!(act(&mut e, Act::LatestRelease { tag: "v99.1.0".into() }, day).update_check, Some("newer"));
+    }
+
+    #[test]
+    fn the_days_turn_waits_behind_a_look_that_is_out() {
+        let now = Instant::now();
+        let h = home("daily-behind");
+        onboarded(&h, "");
+        let mut e = live(&h, true, now);
+        assert!(e.update(Input::default(), now).check_update.is_some(), "the first look");
+        // The answer puts the next day's look a day away.
+        act(&mut e, Act::LatestRelease { tag: format!("v{CURRENT}") }, now);
+        // Check Now ten seconds before the day's look falls due; no answer comes.
+        let asked = now + UPDATE_EVERY - Duration::from_secs(10);
+        let snap = act(&mut e, Act::CheckUpdateNow, asked);
+        assert_eq!(snap.check_update.as_deref(), Some(update::LATEST), "the look the person asked for");
+        // From just before the due time to the end of the wait, no second address and no busy loop.
+        for secs in 1..30 {
+            let snap = e.update(Input::default(), asked + Duration::from_secs(secs));
+            assert_eq!(snap.check_update, None, "{secs}s: one look is out");
+            assert_eq!(snap.update_check, Some("checking"), "{secs}s");
+            let ms = snap.next_wake_ms.expect("a wake");
+            assert!(ms >= 100, "{secs}s: the due day's look must not make the engine wake at once: {ms}");
+        }
+        // Once the wait is over the day's look, long due, is asked for.
+        let snap = e.update(Input::default(), asked + WAIT);
+        assert_eq!(snap.check_update.as_deref(), Some(update::LATEST));
     }
 
     #[test]
