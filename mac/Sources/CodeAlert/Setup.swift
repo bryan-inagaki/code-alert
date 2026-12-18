@@ -322,7 +322,7 @@ struct PanelSlider: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0).onChanged { drag in
-                    let v = min(1, max(0, (drag.location.x - 7) / width))
+                    let v = Double(min(1, max(0, (drag.location.x - 7) / width)))
                     set((v * 20).rounded() / 20)
                 })
         }
