@@ -363,7 +363,13 @@ private struct AboutTab: View {
         Form {
             Section("Code Alert") {
                 LabeledContent("Version", value: agents.version)
-                Text("A panel at the top of your screen for the coding agents running on this Mac. Everything stays on this computer: no account, no licence, nothing sent anywhere.")
+                if let update = model.snap.update, let page = URL(string: update.url) {
+                    LabeledContent("Version \(update.version) is available.") {
+                        Button("Open the Download Page") { NSWorkspace.shared.open(page) }
+                    }
+                }
+                Switch(label: "Check for updates", help: "Asks GitHub once a day for the number of the latest version. Nothing about you or your work is sent.", value: model.binding(\.check_for_updates))
+                Text("A panel at the top of your screen for the coding agents running on this Mac. Your sessions stay on this computer: no account, no licence, and nothing about them sent anywhere.")
                     .foregroundStyle(.secondary)
             }
             Section("Try it") {

@@ -7,7 +7,8 @@ The files in assets/sounds are the ones that were listened to and chosen. A new 
 but is not identical byte for byte, because the touch of the hammer is random noise.
 
 Settling down means done, going up means you are needed, unresolved and rough means it broke,
-and a wave that swells into an open chord means it is tidying up.
+a wave that swells into an open chord means it is tidying up, and three light steps up to a note
+left ringing means the app has started.
 """
 import math
 import random
@@ -154,6 +155,16 @@ def main(folder):
     for i, n in enumerate(notes):
         hit(b, rise - .35 + i * .03, hz(n), HELD, .62 if i == 0 else .44, 0, 400, .45)
     save(f"{folder}/wave.wav", b, .46, 3600)
+
+    # Hello: three light steps up an open chord, the last one left to ring. Quieter than the rest:
+    # it answers something the person just did.
+    random.seed(23)
+    b = silence(1.25)
+    hit(b, 0, hz("F3"), SHORT, .50, .22, 600, .005)
+    hit(b, .09, hz("C4"), SHORT, .58, .22, 700, .005)
+    hit(b, .18, hz("A4"), BAR, .80, .20, 800, .005)
+    hit(b, .18, hz("F4"), BAR, .30, 0, 600, .012)
+    save(f"{folder}/hello.wav", b, .44)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ use crate::server::{Incoming, Server};
 use crate::settings::{Settings, OWN_SOUNDS, SOUND_MOMENTS, SYSTEM_SOUNDS};
 use crate::sound::{sound_file, Sounds};
 use crate::wave;
-use crate::{jump, paths};
+use crate::{jump, paths, update};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,8 +32,17 @@ const IDLE_HIDE: Duration = Duration::from_secs(30);
 const LEAVE_GRACE: Duration = Duration::from_millis(350);
 /// How long the panel stays open after it was opened by a click or shortcut.
 const MANUAL_HOLD: Duration = Duration::from_secs(4);
+/// How far the pill reaches each side of its middle when nothing is running: room for one mark.
+const IDLE_SIDE: f32 = 52.0;
+/// How long the panel stays open when the app starts: long enough to see that it did.
+const GREET: Duration = Duration::from_secs(4);
+/// The same, while it offers to connect the agents: long enough to read the offer and reach it.
+const GREET_OFFER: Duration = Duration::from_secs(20);
 /// Time between checks that the hooks are still in place.
 const HOOK_CHECK: Duration = Duration::from_secs(20);
+/// How often the app is asked to look for a newer version, and how soon again when it got no answer.
+const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
+const UPDATE_RETRY: Duration = Duration::from_secs(3600);
 /// Repairs allowed per agent inside `REPAIR_WINDOW` before giving up.
 const REPAIR_LIMIT: usize = 3;
 const REPAIR_WINDOW: Duration = Duration::from_secs(600);
@@ -143,6 +152,11 @@ pub enum Act {
     TestSound { name: String },
     ShowSamples,
     ClearSamples,
+    /// What GitHub named as the latest release, or nothing when it could not be asked.
+    LatestRelease {
+        #[serde(default)]
+        tag: String,
+    },
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -329,6 +343,15 @@ pub struct Pill {
     /// With a single session, what it is doing, after its mark.
     pub status: String,
     pub status_color: Rgb,
+    /// The left shows the app's own mark in place of words: nothing is running, and this is who is there.
+    pub logo: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct UpdateNote {
+    pub version: String,
+    /// The page to open for it. Always the same page, whatever was reported.
+    pub url: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -409,6 +432,10 @@ pub struct Snapshot {
     pub quit: bool,
     /// Show the settings window now.
     pub show_settings: bool,
+    /// Ask this address for the latest release now, once, and report back with `latest_release`.
+    pub check_update: Option<String>,
+    /// A newer version has been released.
+    pub update: Option<UpdateNote>,
     pub settings: Settings,
     pub agents: AgentsView,
 }
@@ -434,6 +461,8 @@ pub struct Config {
     pub mode: String,
     /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy" or "solo".
     pub demo: String,
+    /// Open the panel once at the start. The app asks for this when a person started it.
+    pub greet: bool,
 }
 
 pub struct Engine {
@@ -472,6 +501,12 @@ pub struct Engine {
     play: Vec<PlaySound>,
     quit: bool,
     show_settings: bool,
+    /// A person started this copy, so it may look for a newer version. Recordings and pictures do not.
+    looks_for_updates: bool,
+    /// When to ask next; nothing yet means at the first chance.
+    update_next: Option<Instant>,
+    /// The newer version that was found.
+    update: Option<String>,
 }
 
 fn remaining(until: Instant, now: Instant) -> Duration {
@@ -540,6 +575,10 @@ impl Engine {
         let store = if config.mode == "samples" { demo_store(now) } else { Store::default() };
         let mut engine = Self::with(true, home, settings, store, server, now);
         engine.refresh_statuses(now);
+        if config.greet {
+            engine.greet(now);
+            engine.looks_for_updates = true;
+        }
         Ok(engine)
     }
 
@@ -575,6 +614,9 @@ impl Engine {
             play: vec![],
             quit: false,
             show_settings: false,
+            looks_for_updates: false,
+            update_next: None,
+            update: None,
         }
     }
 
@@ -962,6 +1004,13 @@ impl Engine {
                 self.left_since = None;
             }
             Act::ClearSamples => self.store.clear_samples(),
+            Act::LatestRelease { tag } => {
+                // No answer leaves what is known as it is, and is asked for again sooner.
+                if !tag.is_empty() {
+                    self.update = update::newer(&tag, env!("CARGO_PKG_VERSION"));
+                    self.update_next = Some(now + UPDATE_EVERY);
+                }
+            }
         }
     }
 
@@ -998,7 +1047,48 @@ impl Engine {
     }
 
     fn hidden(&self, now: Instant) -> bool {
-        self.settings.hide_when_idle && !self.open && self.quiet_since.map(|t| now.saturating_duration_since(t) >= IDLE_HIDE).unwrap_or(false)
+        // The offer to connect is the one thing a new person has to find, so it is not hidden.
+        self.settings.hide_when_idle && !self.open && !self.offering() && self.quiet_since.map(|t| now.saturating_duration_since(t) >= IDLE_HIDE).unwrap_or(false)
+    }
+
+    /// The agents found on this Mac that have none of Code Alert's hooks.
+    fn unconnected(&self) -> Vec<String> {
+        if !self.live {
+            return vec![];
+        }
+        AGENTS.iter().filter(|a| self.statuses.get(a.id) == Some(&Status::Missing)).map(|a| a.name.to_string()).collect()
+    }
+
+    /// Whether the panel offers to connect the agents: some were found, and the person has not yet
+    /// connected them or said no.
+    fn offering(&self) -> bool {
+        !self.settings.onboarded && !self.unconnected().is_empty()
+    }
+
+    /// Opens the panel once when the app starts, so that starting it can be seen: on a screen with
+    /// a notch a closed pill with no session is exactly behind the notch. It closes by itself.
+    fn greet(&mut self, now: Instant) {
+        self.open = true;
+        self.opened = Opened::Done;
+        self.pin_until = Some(now + if self.offering() { GREET_OFFER } else { GREET });
+        self.left_since = None;
+        if let Some((file, volume)) = self.sounds.pick("app_start", &self.settings) {
+            self.play.push(PlaySound { path: file.display().to_string(), volume });
+        }
+    }
+
+    fn may_look_for_updates(&self) -> bool {
+        self.live && self.looks_for_updates && self.settings.check_for_updates
+    }
+
+    /// The address to ask for the latest release, when it is time. Asking counts as done for an
+    /// hour; an answer puts the next time a day away.
+    fn update_check_due(&mut self, now: Instant) -> Option<String> {
+        if !self.may_look_for_updates() || self.update_next.is_some_and(|t| now < t) {
+            return None;
+        }
+        self.update_next = Some(now + UPDATE_RETRY);
+        Some(update::LATEST.to_string())
     }
 
     fn has_content(&self) -> bool {
@@ -1024,7 +1114,8 @@ impl Engine {
     /// Opens on hover and closes when the pointer has left, as the preferences say.
     fn follow_pointer(&mut self, pointer_in: bool, typing: bool, now: Instant) {
         if !self.open {
-            if pointer_in && !self.hidden(now) && self.settings.expand_on_hover && self.has_content() {
+            // With nothing running there is still the panel to see: that the app is there, and its settings.
+            if pointer_in && !self.hidden(now) && self.settings.expand_on_hover {
                 let since = *self.hover_since.get_or_insert(now);
                 if now.saturating_duration_since(since).as_secs_f32() >= self.settings.hover_delay {
                     self.open = true;
@@ -1121,6 +1212,9 @@ impl Engine {
         if self.live {
             at(remaining(self.last_hook_check.unwrap_or(now) + HOOK_CHECK, now));
         }
+        if self.may_look_for_updates() {
+            at(remaining(self.update_next.unwrap_or(now), now));
+        }
         if self.settings.hide_when_idle && !self.open {
             if let Some(q) = self.quiet_since.filter(|q| now.saturating_duration_since(*q) < IDLE_HIDE) {
                 at(remaining(q + IDLE_HIDE, now));
@@ -1168,6 +1262,15 @@ impl Engine {
     fn pill(&self, now: Instant) -> Option<Pill> {
         let store = &self.store;
         let order = store.ordered();
+        if order.is_empty() && self.offering() {
+            // Nothing running and the agents not yet connected: say who this is and what there is to do.
+            return Some(Pill { name: None, words: "Code Alert".to_string(), words_color: TEXT, marks: vec![], status: "Set up".to_string(), status_color: WORK, logo: false });
+        }
+        if order.is_empty() {
+            // Nothing running: the app's own mark and one mark at rest. A notch would otherwise hide the pill whole.
+            let wave = Wave { phase: wave::phase_code(Phase::Ready), since: wave::SETTLED, long: false, unread: false, kids: vec![], tint: DIM, stalled: false };
+            return Some(Pill { name: None, words: String::new(), words_color: DIM, marks: vec![Mark { wave, more: 0 }], status: String::new(), status_color: DIM, logo: true });
+        }
         let first = &store.sessions[*order.first()?];
         let named = |s: &Session, text: String, verb: &str, verb_color: Rgb| {
             let (_, badge, badge_color) = agents::display(&s.source);
@@ -1187,6 +1290,7 @@ impl Engine {
                 marks: vec![Mark { wave, more: 0 }],
                 status,
                 status_color,
+                logo: false,
             });
         }
         let look: Vec<bool> = order.iter().map(|&i| self.wants_a_look(&store.sessions[i], now)).collect();
@@ -1230,7 +1334,7 @@ impl Engine {
             };
             named(s, if s.project.is_empty() { s.display_title() } else { s.project.clone() }, verb, color)
         });
-        Some(Pill { name, words, words_color, marks, status: String::new(), status_color: DIM })
+        Some(Pill { name, words, words_color, marks, status: String::new(), status_color: DIM, logo: false })
     }
 
     fn tint_of(&self, s: &Session) -> Rgb {
@@ -1269,9 +1373,9 @@ impl Engine {
         if hidden {
             return (notch, h, middle);
         }
-        if self.store.sessions.is_empty() {
-            // Nothing running: on a notch screen the pill is exactly the notch (invisible); otherwise a small tab.
-            return (if notch > 0.0 { notch } else { 58.0 }, h, middle);
+        if self.store.sessions.is_empty() && !self.offering() {
+            // Nothing running: a short wing each side of the middle, so the app can be seen to be there.
+            return (middle + IDLE_SIDE * 2.0, h, middle);
         }
         (middle + PILL_SIDE * 2.0, h, middle)
     }
@@ -1518,6 +1622,7 @@ impl Engine {
 
     fn snapshot(&mut self, now: Instant) -> Snapshot {
         self.assign_tints();
+        let check_update = self.update_check_due(now);
         let hidden = self.hidden(now);
         let pill = self.pill(now);
         let (pill_w, pill_h, middle_w) = self.pill_size(hidden);
@@ -1536,9 +1641,8 @@ impl Engine {
         } else {
             format!("{} session{}", store.sessions.len(), if store.sessions.len() == 1 { "" } else { "s" })
         };
-        let unconnected: Vec<String> =
-            if self.live { AGENTS.iter().filter(|a| self.statuses.get(a.id) == Some(&Status::Missing)).map(|a| a.name.to_string()).collect() } else { vec![] };
-        let offer = !unconnected.is_empty() && !self.settings.onboarded;
+        let unconnected = self.unconnected();
+        let offer = self.offering();
         let empty = (store.sessions.is_empty() || offer).then(|| Empty { connect: offer, found: unconnected });
         let sessions = store.ordered().into_iter().enumerate().map(|(place, i)| self.card_of(&store.sessions[i], place == 0, now)).collect();
         let approval_waiting = store.sessions.iter().any(|s| s.pending.as_ref().map(|p| p.ask != Ask::Question).unwrap_or(false));
@@ -1565,6 +1669,9 @@ impl Engine {
             next_wake_ms: self.next_wake(now).map(|d| d.as_millis() as u64),
             quit: self.quit,
             show_settings: std::mem::take(&mut self.show_settings),
+            check_update,
+            // Switched off, it says nothing, whatever it learned before.
+            update: self.update.clone().filter(|_| self.settings.check_for_updates).map(|version| UpdateNote { version, url: update::PAGE.to_string() }),
             settings: self.settings.clone(),
             agents: self.agents_view(),
         }
@@ -1606,6 +1713,173 @@ mod tests {
     fn engine(store: Store, now: Instant) -> Engine {
         let settings = Settings { onboarded: true, ..Default::default() };
         Engine::with(false, PathBuf::from("/nonexistent-code-alert-home"), settings, store, None, now)
+    }
+
+    /// An engine on a notch screen that has found an agent it is not connected to. It is marked
+    /// live so that the offer to connect is made, but it has no sounds and its hooks were "just checked".
+    fn before_setup(onboarded: bool, now: Instant) -> Engine {
+        let settings = Settings { onboarded, ..Default::default() };
+        let mut e = Engine::with(false, PathBuf::from("/nonexistent-code-alert-home"), settings, Store::default(), None, now);
+        e.live = true;
+        e.last_hook_check = Some(now);
+        e.statuses.insert(AGENTS[0].id, Status::Missing);
+        e.screen = Screen { notch_w: 180.0, bar_h: 32.0 };
+        e
+    }
+
+    #[test]
+    fn before_the_agents_are_connected_the_pill_can_be_seen_beside_the_notch() {
+        let now = Instant::now();
+        let mut e = before_setup(false, now);
+        let snap = e.snapshot(now);
+        assert!(snap.pill_w > snap.middle_w, "the pill reaches past the notch");
+        let pill = snap.pill.expect("a pill with something to read");
+        assert_eq!((pill.words.as_str(), pill.status.as_str(), pill.logo), ("Code Alert", "Set up", false));
+        assert!(pill.name.is_none() && pill.marks.is_empty());
+        // Hiding when idle does not take it away while the offer stands.
+        e.settings.hide_when_idle = true;
+        let later = now + IDLE_HIDE + Duration::from_secs(5);
+        e.last_hook_check = Some(later);
+        let snap = e.snapshot(later);
+        assert!(!snap.hidden && snap.pill_w > snap.middle_w);
+        // Once the person has connected or skipped, nothing running means nothing to see.
+        // Once the person has connected or skipped, the pill goes back to resting (below).
+        let mut e = before_setup(true, now);
+        assert_eq!(e.snapshot(now).pill.unwrap().status, "");
+    }
+
+    #[test]
+    fn with_nothing_running_a_notch_screen_still_shows_that_the_app_is_there() {
+        let now = Instant::now();
+        let mut e = before_setup(true, now);
+        let snap = e.snapshot(now);
+        // A short wing each side of the notch, with one resting mark and no words.
+        assert_eq!(snap.pill_w, snap.middle_w + IDLE_SIDE * 2.0);
+        let pill = snap.pill.expect("a resting pill");
+        assert!(pill.name.is_none() && pill.words.is_empty() && pill.status.is_empty());
+        assert!(pill.logo, "the app's mark on the left");
+        assert_eq!(pill.marks.len(), 1);
+        let wave = &pill.marks[0].wave;
+        assert_eq!((wave.phase, wave.tint, wave.unread, wave.stalled), (wave::phase_code(Phase::Ready), DIM, false, false));
+        // Someone who wants nothing there can have that: hiding when idle takes it away.
+        e.settings.hide_when_idle = true;
+        let later = now + IDLE_HIDE + Duration::from_secs(5);
+        e.last_hook_check = Some(later);
+        let snap = e.snapshot(later);
+        assert!(snap.hidden);
+        assert_eq!(snap.pill_w, snap.middle_w);
+        // A screen without a notch shows the same, around its small middle.
+        let mut e = before_setup(true, now);
+        e.screen = Screen { notch_w: 0.0, bar_h: 24.0 };
+        let snap = e.snapshot(now);
+        let pill = snap.pill.expect("a resting pill");
+        assert!(pill.logo && pill.marks.len() == 1);
+        assert_eq!((snap.middle_w, snap.pill_w), (NO_NOTCH_GAP, NO_NOTCH_GAP + IDLE_SIDE * 2.0));
+    }
+
+    #[test]
+    fn starting_the_app_opens_the_panel_once_and_it_closes_by_itself() {
+        let now = Instant::now();
+        for (onboarded, hold) in [(true, GREET), (false, GREET_OFFER)] {
+            let mut e = before_setup(onboarded, now);
+            e.greet(now);
+            assert!(e.snapshot(now).open, "open at the start");
+            let mut at = now;
+            // Nobody touches it: still open just before the hold ends, closed soon after.
+            e.follow_pointer(false, false, at);
+            at = now + hold - Duration::from_millis(100);
+            e.follow_pointer(false, false, at);
+            assert!(e.open, "held for {hold:?}");
+            at = now + hold + LEAVE_GRACE + Duration::from_millis(100);
+            e.follow_pointer(false, false, at);
+            e.follow_pointer(false, false, at + LEAVE_GRACE + Duration::from_millis(100));
+            assert!(!e.open, "closed after {hold:?}");
+        }
+    }
+
+    #[test]
+    fn the_pointer_opens_the_panel_with_nothing_running_and_leaving_closes_it() {
+        let now = Instant::now();
+        let mut e = before_setup(true, now);
+        assert!(!e.has_content(), "no session and nothing to connect");
+        e.follow_pointer(true, false, now);
+        let at = now + Duration::from_millis(200);
+        e.follow_pointer(true, false, at);
+        assert!(e.open, "resting on the pill opens it without a click");
+        // It stays open while the pointer is in it, however long.
+        e.follow_pointer(true, false, at + Duration::from_secs(60));
+        assert!(e.open);
+        let left = at + Duration::from_secs(61);
+        e.follow_pointer(false, false, left);
+        e.follow_pointer(false, false, left + LEAVE_GRACE + Duration::from_millis(50));
+        assert!(!e.open, "and closes once the pointer has left");
+    }
+
+    #[test]
+    fn starting_the_app_plays_its_sound_unless_sounds_are_off() {
+        let now = Instant::now();
+        let mut e = before_setup(true, now);
+        e.sounds.live = true;
+        e.greet(now);
+        assert_eq!(e.play.len(), 1);
+        assert!(e.play[0].path.ends_with("hello.wav"), "{}", e.play[0].path);
+        for change in [|s: &mut Settings| s.sounds_on = false, |s: &mut Settings| { s.sounds.insert("app_start".into(), "Off".into()); }] {
+            let mut e = before_setup(true, now);
+            e.sounds.live = true;
+            change(&mut e.settings);
+            e.greet(now);
+            assert!(e.play.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_copy_a_person_started_asks_for_the_latest_release_once_a_day() {
+        let now = Instant::now();
+        let mut e = before_setup(true, now);
+        assert_eq!(e.snapshot(now).check_update, None, "a recording or a picture never asks");
+        e.looks_for_updates = true;
+        assert_eq!(e.snapshot(now).check_update.as_deref(), Some(update::LATEST));
+        assert_eq!(e.snapshot(now + Duration::from_secs(5)).check_update, None, "asked once, not at every turn");
+        // No answer: asked again after an hour.
+        e.act(Act::LatestRelease { tag: String::new() }, now + Duration::from_secs(10));
+        assert_eq!(e.snapshot(now + Duration::from_secs(1800)).check_update, None);
+        let later = now + UPDATE_RETRY + Duration::from_secs(1);
+        assert!(e.snapshot(later).check_update.is_some());
+        // An answer: nothing more for a day.
+        e.act(Act::LatestRelease { tag: format!("v{}", env!("CARGO_PKG_VERSION")) }, later);
+        assert_eq!(e.snapshot(later + UPDATE_EVERY - Duration::from_secs(60)).check_update, None);
+        assert!(e.snapshot(later + UPDATE_EVERY + Duration::from_secs(1)).check_update.is_some());
+        assert!(e.next_wake(later).is_some_and(|d| d <= UPDATE_EVERY), "it wakes up for the next look");
+    }
+
+    #[test]
+    fn a_newer_release_is_shown_with_the_fixed_page_and_an_odd_answer_is_not() {
+        let now = Instant::now();
+        let mut e = before_setup(true, now);
+        e.looks_for_updates = true;
+        assert_eq!(e.snapshot(now).update, None);
+        e.act(Act::LatestRelease { tag: "v99.0.0".into() }, now);
+        assert_eq!(e.snapshot(now).update, Some(UpdateNote { version: "99.0.0".into(), url: update::PAGE.into() }));
+        // No answer later on does not take the news away.
+        e.act(Act::LatestRelease { tag: String::new() }, now);
+        assert!(e.snapshot(now).update.is_some());
+        // Switched off: nothing is shown and nothing is asked.
+        e.settings.check_for_updates = false;
+        let snap = e.snapshot(now + UPDATE_EVERY * 2);
+        assert_eq!((snap.update, snap.check_update), (None, None));
+        e.settings.check_for_updates = true;
+        // The same version, an older one, or something that is no version: no news.
+        for tag in [format!("v{}", env!("CARGO_PKG_VERSION")), "v0.0.1".to_string(), "https://evil.example/x".to_string(), "v99.0.0-beta".to_string()] {
+            e.act(Act::LatestRelease { tag: tag.clone() }, now);
+            assert_eq!(e.snapshot(now).update, None, "{tag}");
+        }
+    }
+
+    #[test]
+    fn an_engine_that_was_not_asked_to_greet_starts_closed() {
+        let now = Instant::now();
+        let mut e = before_setup(false, now);
+        assert!(!e.snapshot(now).open);
     }
 
     fn approval(store: &mut Store, session: &str, conn: u64, command: &str, now: Instant) {
@@ -2040,11 +2314,11 @@ mod tests {
         // It goes over the wire as JSON.
         let text = serde_json::to_string(&snap).unwrap();
         assert!(text.contains("\"next_wake_ms\""));
-        // Nothing running and nothing to connect: an empty panel says so, and a notch hides the pill.
+        // Nothing running and nothing to connect: an empty panel says so, and the pill rests beside the notch.
         let mut e = engine(Store::default(), t0);
         let snap = e.update(Input { screen: Some(Screen { notch_w: 180.0, bar_h: 32.0 }), ..Default::default() }, t0);
         assert_eq!(snap.empty, Some(Empty { connect: false, found: vec![] }));
-        assert_eq!(snap.pill_w, 180.0);
+        assert_eq!(snap.pill_w, 180.0 + IDLE_SIDE * 2.0);
         assert!(!snap.has_content);
         assert_eq!(snap.next_wake_ms, None, "nothing to wait for");
     }

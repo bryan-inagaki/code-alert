@@ -15,6 +15,7 @@ pub const SOUND_MOMENTS: &[(&str, &str, &str)] = &[
     ("session_start", "Session start", "A new agent session appeared"),
     ("compacting", "Memory full", "The agent is compacting its context"),
     ("reminder", "Reminder", "Something has been waiting for you a while"),
+    ("app_start", "App start", "Code Alert was started"),
 ];
 
 /// Code Alert's own sounds: the name shown in the settings, and the file.
@@ -24,6 +25,7 @@ pub const OWN_SOUNDS: &[(&str, &str, &[u8])] = &[
     ("Knock knock", "knock-knock.wav", include_bytes!("../assets/sounds/knock-knock.wav")),
     ("Alarm chord", "alarm-chord.wav", include_bytes!("../assets/sounds/alarm-chord.wav")),
     ("Wave", "wave.wav", include_bytes!("../assets/sounds/wave.wav")),
+    ("Hello", "hello.wav", include_bytes!("../assets/sounds/hello.wav")),
 ];
 
 /// What these moments played before Code Alert had its own sounds, and what they play now.
@@ -32,7 +34,7 @@ const FORMER_SOUNDS: &[(&str, &str, &str)] =
 /// The same for the moments that got their own sounds later.
 const FORMER_SOUNDS_2: &[(&str, &str, &str)] = &[("compacting", "Submarine", "Wave"), ("reminder", "Purr", "Knock knock")];
 /// Which of Code Alert's sound sets the file has been moved over to.
-const SOUND_SET: u32 = 2;
+const SOUND_SET: u32 = 3;
 
 /// macOS's own alert sounds, found in /System/Library/Sounds.
 pub const SYSTEM_SOUNDS: &[&str] = &[
@@ -107,6 +109,10 @@ pub struct Settings {
 
     // ---- Shortcuts ----
     pub shortcuts_on: bool,
+
+    // ---- Updates ----
+    /// Ask GitHub now and then whether a newer version has been released.
+    pub check_for_updates: bool,
 }
 
 impl Default for Settings {
@@ -121,6 +127,7 @@ impl Default for Settings {
             ("session_start", "Off"),
             ("compacting", "Wave"),
             ("reminder", "Knock knock"),
+            ("app_start", "Hello"),
         ] {
             sounds.insert(key.to_string(), sound.to_string());
         }
@@ -159,6 +166,7 @@ impl Default for Settings {
             cursor_answers: false,
             native_approvals: false,
             shortcuts_on: true,
+            check_for_updates: true,
         }
     }
 }
@@ -188,9 +196,6 @@ impl Settings {
     /// Moves a file from before Code Alert had its own sounds over to them. The old defaults are in
     /// everyone's file, so they are not a choice; any other sound is, and stays.
     fn adopt_own_sounds(&mut self) {
-        if self.sound_set >= SOUND_SET {
-            return;
-        }
         fn replace(sounds: &mut BTreeMap<String, String>, pairs: &[(&str, &str, &str)]) {
             for (moment, old, new) in pairs {
                 if let Some(sound) = sounds.get_mut(*moment).filter(|s| s.as_str() == *old) {
@@ -198,16 +203,22 @@ impl Settings {
                 }
             }
         }
-        // The first set came with a sound for long tasks; a file that has one moved over already.
-        if !self.sounds.contains_key("finished_long") {
-            let long = match self.sounds.get("finished") {
-                Some(chosen) if chosen != "Glass" => chosen.clone(),
-                _ => "Big finish".to_string(),
-            };
-            self.sounds.insert("finished_long".to_string(), long);
-            replace(&mut self.sounds, FORMER_SOUNDS);
+        if self.sound_set < 2 {
+            // The first set came with a sound for long tasks; a file that has one moved over already.
+            if !self.sounds.contains_key("finished_long") {
+                let long = match self.sounds.get("finished") {
+                    Some(chosen) if chosen != "Glass" => chosen.clone(),
+                    _ => "Big finish".to_string(),
+                };
+                self.sounds.insert("finished_long".to_string(), long);
+                replace(&mut self.sounds, FORMER_SOUNDS);
+            }
+            replace(&mut self.sounds, FORMER_SOUNDS_2);
         }
-        replace(&mut self.sounds, FORMER_SOUNDS_2);
+        if self.sound_set < 3 {
+            // The third set added a sound for the app starting. A file from before has no such moment.
+            self.sounds.entry("app_start".to_string()).or_insert_with(|| "Hello".to_string());
+        }
         self.sound_set = SOUND_SET;
     }
 
@@ -292,6 +303,16 @@ mod tests {
         assert_eq!(get(&s, "finished_long"), "Pop");
         assert_eq!(get(&s, "compacting"), "Wave");
         assert_eq!(get(&s, "reminder"), "Tink");
+
+        // A file from before the app had a sound for starting gets it, once; a choice made since stays.
+        let mut s: Settings = serde_json::from_str(r#"{"sound_set": 2, "sounds": {"finished": "Glass", "compacting": "Submarine"}}"#).unwrap();
+        s.adopt_own_sounds();
+        assert_eq!(get(&s, "app_start"), "Hello");
+        assert_eq!(get(&s, "compacting"), "Submarine", "the second set is not gone through again");
+        s.sounds.insert("app_start".into(), "Off".into());
+        s.adopt_own_sounds();
+        assert_eq!(get(&s, "app_start"), "Off");
+        assert_eq!(Settings::default().sounds["app_start"], "Hello");
 
         // Who had silenced finished turns, or picked another sound, gets the same for the long ones.
         let mut s: Settings = serde_json::from_str(r#"{"sounds": {"finished": "Off"}}"#).unwrap();

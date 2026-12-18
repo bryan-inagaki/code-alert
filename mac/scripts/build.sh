@@ -34,6 +34,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp .build/release/code-alert "$APP/Contents/MacOS/code-alert"
 cp ../app/target/native/release/code-alert-bridge "$APP/Contents/MacOS/code-alert-bridge"
+# The icon is drawn by scripts/make-icon.swift and kept in Resources.
+cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 BUNDLE_ID=us.inagaki.code-alert
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' ../app/Cargo.toml | head -1)
@@ -46,6 +48,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>Code Alert</string>
   <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleExecutable</key><string>code-alert</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>

@@ -86,8 +86,18 @@ final class AppModel: ObservableObject {
         guard let first = AppModel.ask(AppModel.input(screen: screen, extra: [:])) else {
             fatalError("Code Alert's core did not answer.")
         }
-        snap = first
+        var kept = first
+        kept.sounds = []
+        kept.check_update = nil
+        snap = kept
         schedule(first)
+        // The first answer can already ask for a sound: the one for the app starting.
+        for sound in first.sounds {
+            play(sound)
+        }
+        if let address = first.check_update {
+            askForLatestRelease(address)
+        }
     }
 
     // ------------------------------------------------------------------
@@ -165,11 +175,15 @@ final class AppModel: ObservableObject {
         for sound in new.sounds {
             play(sound)
         }
+        if let address = new.check_update {
+            askForLatestRelease(address)
+        }
         let old = snap
         snapTime = Date()
         // Things asked for once must not be asked for again by a later comparison.
         var kept = new
         kept.sounds = []
+        kept.check_update = nil
         if kept != old {
             snap = kept
         }
@@ -191,6 +205,26 @@ final class AppModel: ObservableObject {
         t.tolerance = seconds >= 1 ? min(seconds * 0.1, 1) : 0
         RunLoop.main.add(t, forMode: .common)
         timer = t
+    }
+
+    /// Asks the address the engine gave for the name of the latest release, and hands the engine
+    /// what came back; the engine decides what it means. Nothing is sent but the request: no
+    /// cookies, nothing kept, nothing that says who is asking. No answer is reported as no name.
+    private func askForLatestRelease(_ address: String) {
+        guard let url = URL(string: address), url.scheme == "https" else { return }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Code-Alert", forHTTPHeaderField: "User-Agent")
+        request.httpShouldHandleCookies = false
+        URLSession(configuration: .ephemeral).dataTask(with: request) { [weak self] data, response, _ in
+            var tag = ""
+            if let data, data.count < 1_000_000, (response as? HTTPURLResponse)?.statusCode == 200,
+               let answer = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let name = answer["tag_name"] as? String, name.count <= 40 {
+                tag = name
+            }
+            DispatchQueue.main.async { self?.send(["t": "latest_release", "tag": tag]) }
+        }.resume()
     }
 
     private func play(_ sound: PlaySound) {

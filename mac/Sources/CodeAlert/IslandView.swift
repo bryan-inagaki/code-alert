@@ -38,6 +38,8 @@ struct IslandRoot: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        // The same for the open panel: coming in and going out are both reported.
+        .onHover { _ in model.update() }
         .animation(openAnimation(still: s.still), value: s.open)
         .animation(openAnimation(still: s.still), value: model.openHeight)
         .animation(openAnimation(still: s.still), value: s.pill_w)
@@ -71,7 +73,12 @@ struct PillView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .onHover { hovered = $0 }
+        // The window's own tracking does not report the pointer over this view, which takes hover
+        // for itself, so the engine is told from here too. Where the pointer is, it asks macOS.
+        .onHover {
+            hovered = $0
+            model.update()
+        }
         .onTapGesture { model.send("toggle") }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(s.summary.isEmpty ? "Code Alert" : "Code Alert, \(s.summary)")
@@ -91,6 +98,8 @@ struct PillView: View {
                     if !name.verb.isEmpty {
                         Text(name.verb).font(.system(size: 12)).foregroundStyle(Color(name.verb_color)).lineLimit(1).fixedSize()
                     }
+                } else if pill.logo {
+                    LogoBars()
                 } else {
                     Text(pill.words).font(.system(size: 12)).foregroundStyle(Color(pill.words_color)).lineLimit(1).fixedSize()
                 }
@@ -116,6 +125,23 @@ struct PillView: View {
             .padding(.horizontal, 8)
             .frame(width: side)
         }
+    }
+}
+
+/// The app's mark: seven bars standing on one line, the fifth in amber. The same heights as the
+/// wordmark and the icon.
+struct LogoBars: View {
+    private static let heights: [CGFloat] = [84, 132, 198, 258, 300, 222, 108]
+    var height: CGFloat = 13
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 1.6) {
+            ForEach(Array(Self.heights.enumerated()), id: \.offset) { i, h in
+                Capsule().fill(i == 4 ? Ink.need : Ink.work).frame(width: 2, height: max(2, h / 300 * height))
+            }
+        }
+        .frame(height: height, alignment: .bottom)
+        .accessibilityHidden(true)
     }
 }
 
@@ -167,6 +193,17 @@ struct HeaderView: View {
                 .foregroundStyle(s.summary_need ? Ink.need : Ink.text)
                 .lineLimit(1)
             Spacer(minLength: 0)
+            if let update = s.update, let page = URL(string: update.url) {
+                // A newer version: said quietly, and one click from its page.
+                Button("\(update.version) available") { NSWorkspace.shared.open(page) }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Ink.work)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.trailing, 6)
+                    .help("Open the download page for Code Alert \(update.version)")
+            }
             IconButton(symbol: s.settings.sounds_on ? "speaker.wave.2.fill" : "speaker.slash.fill", tip: s.settings.sounds_on ? "Sounds are on" : "Sounds are off", tint: s.settings.sounds_on ? nil : Ink.coral) {
                 model.send("toggle_sounds")
             }

@@ -1,6 +1,6 @@
 # Settings and sounds
 
-**Owns:** the settings file and every setting in it; the sounds, when one is chosen and how it is played; reminders; the global shortcuts; the Settings window. **Paths:** `app/src/settings.rs`, `app/src/sound.rs`, `app/scripts/make-sounds.py`, `app/assets/sounds/`, `mac/Sources/CodeAlert/SettingsView.swift`, `mac/Sources/CodeAlert/Hotkeys.swift`
+**Owns:** the settings file and every setting in it; the sounds, when one is chosen and how it is played; reminders; the global shortcuts; the Settings window. **Paths:** `app/src/settings.rs`, `app/src/update.rs`, `app/src/sound.rs`, `app/scripts/make-sounds.py`, `app/assets/sounds/`, `mac/Sources/CodeAlert/SettingsView.swift`, `mac/Sources/CodeAlert/Hotkeys.swift`
 
 ## ST1. The settings file
 
@@ -11,10 +11,12 @@
 - **ST1.4 Saving.** The whole file is written after every change, as indented JSON. The `.code-alert` folder is made if needed. The text is written to `settings.json.tmp` and then renamed over `settings.json`, so the file is never half written. A save that fails is ignored and the change stays in effect until the app quits.
 - **ST1.5 Applying a change.** The Settings window sends the complete set of settings on every change. The engine takes it as it is, without checking ranges, and saves only when it differs from what it holds. The values listed in ST2 are what the window offers; a file edited by hand can hold others.
 - **ST1.6 Pictures.** When the app is started to make a picture, the file is neither read nor written and every setting has its default.
-- **ST1.7 Earlier default sounds.** `sound_set` records which set of default sounds the file has been moved to; the current set is 2, and a file without the field counts as set 0. On loading a file below set 2:
+- **ST1.7 Earlier default sounds.** `sound_set` records which set of default sounds the file has been moved to; the current set is 3, and a file without the field counts as set 0. On loading a file below set 2:
   - When `sounds` has no `finished_long` entry, one is added: the sound chosen for `finished` when there is one and it is not `Glass`, otherwise `Big finish`. Then `needs_you` changes from `Ping` to `Knock knock`, `finished` from `Glass` to `Done`, and `error` from `Basso` to `Alarm chord`.
   - `compacting` changes from `Submarine` to `Wave`, and `reminder` from `Purr` to `Knock knock`.
-  - Any other chosen sound, including `Off`, is kept. `sound_set` becomes 2, so a person who later picks one of the replaced sounds keeps it.
+  - Any other chosen sound, including `Off`, is kept. The two steps above are for a file below set 2.
+  - A file below set 3 that has no `app_start` moment gets it with `Hello`; one that has it keeps what it says.
+  - `sound_set` becomes 3, so a person who later picks one of the replaced sounds, or silences the start-up sound, keeps that.
 
 ## ST2. The settings
 
@@ -47,7 +49,7 @@
 | `sounds_on` | `true` | on, off | Sounds on. When off, no moment plays a sound. |
 | `volume` | `0.6` | 0 to 1, in steps of 0.05 | How loud every sound is played. A value outside 0 to 1 is brought to the nearer end. |
 | `sounds` | see ST3.2 | one sound name, or `Off`, per moment | The sound for each moment. |
-| `sound_set` | `2` | set by the app | See ST1.7. |
+| `sound_set` | `3` | set by the app | See ST1.7. |
 | `quiet_hours` | `false` | on, off | No sounds during the quiet hours. |
 | `quiet_from` | `1320` (22:00) | a time of day, as minutes after midnight | Start of the quiet hours. Offered only while `quiet_hours` is on. |
 | `quiet_until` | `480` (08:00) | a time of day, as minutes after midnight | End of the quiet hours. Offered only while `quiet_hours` is on. |
@@ -56,6 +58,7 @@
 | `cursor_answers` | `false` | on, off | Answer Cursor's command approvals in the panel. See "Agents and hooks". |
 | `native_approvals` | `false` | on, off | Leave approvals to the agent's own prompt; the panel only points at them. See "Agents and hooks". |
 | `shortcuts_on` | `true` | on, off | Use the global shortcuts (ST6). |
+| `check_for_updates` | `true` | on, off | Ask GitHub about once a day whether a newer version has been released, and say so when one has (ST8). |
 
 - **ST2.2 Owned elsewhere.** The table says what each setting is for. The exact behaviour of the panel settings belongs to "Panel", of stalled and forgotten sessions to "Sessions", and of the agent settings to "Agents and hooks".
 - **ST2.3 Long task.** The work counted for `long_task_minutes` is the length of the turn without the time it spent waiting for the person. A turn is long only when that is more than the limit.
@@ -74,12 +77,13 @@
 | `session_start` | Session start | A new agent session appeared | `Off` |
 | `compacting` | Memory full | The agent is compacting its context by itself | `Wave` |
 | `reminder` | Reminder | Something has been waiting for the person a while (ST5) | `Knock knock` |
+| `app_start` | App start | Code Alert was started by a person (Panel PN3.12) | `Hello` |
 
-- **ST3.2 The app's own sounds.** Five sounds are part of the program: `Done` (`done.wav`), `Big finish` (`big-finish.wav`), `Knock knock` (`knock-knock.wav`), `Alarm chord` (`alarm-chord.wav`) and `Wave` (`wave.wav`). Before one is played it is written to the folder `code-alert-sounds` in the person's temporary folder, unless the same bytes are already there.
+- **ST3.2 The app's own sounds.** Six sounds are part of the program: `Done` (`done.wav`), `Big finish` (`big-finish.wav`), `Knock knock` (`knock-knock.wav`), `Alarm chord` (`alarm-chord.wav`), `Wave` (`wave.wav`) and `Hello` (`hello.wav`). Before one is played it is written to the folder `code-alert-sounds` in the person's temporary folder, unless the same bytes are already there.
 - **ST3.3 The Mac's sounds.** Fourteen of macOS's alert sounds are offered: `Basso`, `Blow`, `Bottle`, `Frog`, `Funk`, `Glass`, `Hero`, `Morse`, `Ping`, `Pop`, `Purr`, `Sosumi`, `Submarine`, `Tink`. Such a name is played from `/System/Library/Sounds/NAME.aiff`.
 - **ST3.4 Finding a sound by name.** A name is looked up among the app's own sounds first, then as a file of ST3.3. An empty name, `Off`, a name containing `/` or `..`, and a name for which no file exists give no sound. The person cannot choose a sound file of their own: a name never leads outside the app's own sounds and `/System/Library/Sounds`.
 - **ST3.5 Sound files.** Every file in `app/assets/sounds` is a WAV file with one channel, 16 bits and 44,100 samples a second. Each starts with at least 80 ms of silence and ends with at least 300 ms of silence, so a player that garbles the first instant or drops the last one does not clip the sound.
-- **ST3.6 The recipe.** `python3 scripts/make-sounds.py FOLDER`, run from `app`, computes all five sounds and writes them to FOLDER with that silence at both ends. The files in `app/assets/sounds` are the ones the app plays.
+- **ST3.6 The recipe.** `python3 scripts/make-sounds.py FOLDER`, run from `app`, computes all six sounds and writes them to FOLDER with that silence at both ends. The files in `app/assets/sounds` are the ones the app plays.
 
 ## ST4. Playing a sound
 
@@ -122,4 +126,12 @@
 - **ST7.4 Panel tab.** Holds `max_width`, `max_height`, `text_size`; `expand_on_hover`, `hover_delay`, `collapse_on_leave`, `expand_for_attention`, `expand_when_done`, `done_dwell`, `smart_suppression`, `hide_when_idle`; `click_to_jump`, `title_project`, `model_tag`, `show_subagents`, `idle_cleanup_minutes`; `notch_width_adjust` and `notch_height_adjust`.
 - **ST7.5 Sounds tab.** Holds `sounds_on` and `volume`; one row per moment with a list to choose from (`Off`, the app's own sounds, the Mac's sounds) and a play button (ST4.5); `quiet_hours` with `quiet_from` and `quiet_until`; and `reminder_minutes`, `long_task_minutes` and `stall_minutes`.
 - **ST7.6 Shortcuts tab.** Holds the `shortcuts_on` switch and lists the four shortcuts of ST6.1. The keys cannot be changed.
-- **ST7.7 About tab.** Shows the version and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".
+- **ST7.7 About tab.** Shows the version; when a newer one is known (ST8.4), a line naming it with a button that opens its page; the `check_for_updates` switch; and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".
+
+## ST8. Updates
+
+- **ST8.1 Who looks.** Only a copy that a person started (Shell MA1.3, `greet`) with `check_for_updates` on looks for a newer version. A copy started for a picture or a recording never does, and neither does one that is not live.
+- **ST8.2 When.** The engine asks for a look by putting the address in the snapshot's `check_update`, once: at the first snapshot, and again a day after the last answer. Having asked, it does not ask again for an hour, so that a look that got no answer is tried again then. `next_wake_ms` covers the wait.
+- **ST8.3 What is asked.** The address is fixed in the engine (`update::LATEST`, GitHub's "latest release" for this project). The app sends a plain request for it, with no cookies, nothing stored and nothing that says who is asking, and reports the release's tag name back with the action `latest_release`; when it could not get one (no network, another status than 200, an answer of a megabyte or more, a name longer than 40 characters) it reports an empty name. An empty name changes nothing that is known.
+- **ST8.4 What counts as newer.** A tag is a version when, after an optional leading `v`, it is two to four whole numbers of at most six digits joined by dots, and nothing else. It is newer when its numbers, compared one by one with a missing number counting as 0, are greater than this copy's own version. A tag that is not a version, the same version and an older one are no news, and take away any news there was.
+- **ST8.5 What is shown.** While a newer version is known and `check_for_updates` is on, the snapshot carries `update` with that version and the page to open. The page is fixed in the engine (`update::PAGE`) and is never taken from the answer. The open panel's top row and the About tab say that the version is available and open that page on a click. Nothing is downloaded or installed by the app, no sound plays, and the panel does not open for it.

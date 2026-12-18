@@ -72,6 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch mode {
         case .live(let samples):
             config["mode"] = samples ? "samples" : "live"
+            // Started by a person: the panel opens once, so that starting the app can be seen.
+            config["greet"] = true
         case .film:
             config["mode"] = "live"
         case .panelShot, .settingsShot:
@@ -85,7 +87,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let reply = try? JSONSerialization.jsonObject(with: Data(bytes: answer, count: strlen(answer))) as? [String: Any]
             if let problem = reply?["error"] as? String {
                 FileHandle.standardError.write("\(problem)\n".data(using: .utf8)!)
-                exit(problem.contains("already running") ? 0 : 1)
+                let running = problem.contains("already running")
+                // Opened by hand while a copy is already running: say so, or it looks as if
+                // nothing happened. The app has no Dock icon to show that it is there.
+                if running, case .live = mode {
+                    let note = NSAlert()
+                    note.messageText = "Code Alert is already running"
+                    note.informativeText = "Look for it at the top of your screen, around the notch, and in the menu bar. To use this copy instead, quit the one that is running first."
+                    NSApp.activate(ignoringOtherApps: true)
+                    note.runModal()
+                }
+                exit(running ? 0 : 1)
             }
         }
 

@@ -149,6 +149,13 @@ struct Pill: Codable, Equatable {
     /// With a single session, what it is doing.
     var status: String
     var status_color: [Int]
+    /// The left shows the app's own mark in place of words.
+    var logo: Bool
+}
+
+struct UpdateNote: Codable, Equatable {
+    var version: String
+    var url: String
 }
 
 struct EmptyState: Codable, Equatable {
@@ -226,6 +233,7 @@ struct Settings: Codable, Equatable {
     var cursor_answers: Bool
     var native_approvals: Bool
     var shortcuts_on: Bool
+    var check_for_updates: Bool
 }
 
 struct Snapshot: Codable, Equatable {
@@ -250,6 +258,10 @@ struct Snapshot: Codable, Equatable {
     var next_wake_ms: UInt64?
     var quit: Bool
     var show_settings: Bool
+    /// Ask this address for the latest release now, once.
+    var check_update: String?
+    /// A newer version has been released.
+    var update: UpdateNote?
     var settings: Settings
     var agents: AgentsView
 }

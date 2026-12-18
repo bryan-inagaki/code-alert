@@ -57,6 +57,9 @@ A panel at the top of the screen that shows what your coding agents are doing.
   they are passed to another program, and the program to run is never taken
   from them. See `jump.rs`.
 - The app's look is its own. Do not copy another app's icons or layout.
+- The app's one request to the network is the look for a newer version (`update.rs`; Settings spec
+  ST8): a fixed address, nothing sent with it, and nothing from the answer used but a version
+  number. Do not add another request, or send anything about the person or their sessions.
 
 ## Setup notes
 

@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Codex-supported-A34E86" alt="Codex supported">
   <img src="https://img.shields.io/badge/core-Rust-B7410E" alt="Core written in Rust">
   <img src="https://img.shields.io/badge/app-Swift-F05138" alt="App written in Swift">
-  <img src="https://img.shields.io/badge/network-none-2EA44F" alt="Uses no network">
+  <img src="https://img.shields.io/badge/your%20data-stays%20on%20your%20Mac-2EA44F" alt="Your data stays on your Mac">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-59636E" alt="License: MIT"></a>
 </p>
 
@@ -171,7 +171,7 @@ A tool that can approve a command on your behalf should say exactly what it does
 |---|---|
 | **Hooks** | Connecting an agent adds entries to that agent's own settings file that call a small helper. The file is backed up first. Disconnecting removes those entries and nothing else. |
 | **Its own files** | Settings, backups, the helper's launcher and a local socket live in `~/.code-alert`. Delete that folder and the app, and it is gone. |
-| **The network** | None. The agents talk to the app over a socket in your home folder. No account, no server, no telemetry. |
+| **The network** | Nothing about you or your sessions leaves your Mac. The agents talk to the app over a socket in your home folder. No account, no server, no telemetry. The one thing the app fetches is the number of the latest version, from GitHub, once a day, so it can tell you about an update; it sends nothing with that request, and a switch in Settings turns it off. |
 | **When it is not running** | A hook costs one file check, and your agent behaves as if Code Alert were not installed. |
 | **Answers** | An answer goes only to the exact request that was on the card. A request too large to show in full cannot be allowed from the panel, only denied or handed back to the terminal. |
 
