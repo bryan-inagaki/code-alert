@@ -1,0 +1,18 @@
+# How GitHub drafts a release's notes from the pull requests merged since the last release:
+# sorted by label under these headings. The draft is a start; the notes are edited by hand before
+# the release is published.
+changelog:
+  exclude:
+    labels:
+      - skip-notes
+  categories:
+    - title: New
+      labels:
+        - feature
+        - enhancement
+    - title: Fixed
+      labels:
+        - bug
+    - title: Behind the scenes
+      labels:
+        - "*"
