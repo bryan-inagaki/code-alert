@@ -9,9 +9,27 @@
 #   CODE_ALERT_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
 #   CODE_ALERT_NOTARY_PROFILE=profile-name sh mac/scripts/build.sh
 # Without them the app is signed for this Mac only.
+#
+# A copy can install a newer version from the app only when it carries the public half of the
+# update key, mac/scripts/update-key.pub (Settings ST8.9, ST8.15). Without that file the build
+# still works, but a copy that is to be notarised, and so handed out, is refused.
 set -e
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
+
+KEY_FILE="$ROOT/scripts/update-key.pub"
+UPDATE_KEY=""
+if [ -f "$KEY_FILE" ]; then
+  UPDATE_KEY=$(tr -d ' \t\r\n' < "$KEY_FILE")
+fi
+if [ -n "$UPDATE_KEY" ] && ! printf '%s' "$UPDATE_KEY" | grep -Eq '^[A-Za-z0-9+/]+={0,2}$'; then
+  echo "$KEY_FILE does not hold a public key (expected the base64 text that Sparkle's generate_keys prints)." >&2
+  exit 1
+fi
+if [ -z "$UPDATE_KEY" ] && [ "$1" != "--no-app" ] && [ -n "$CODE_ALERT_NOTARY_PROFILE" ]; then
+  echo "$KEY_FILE is missing or empty. A copy to be notarised and handed out must be able to install updates; not building it." >&2
+  exit 1
+fi
 
 # Rust writes the folders its source came from into the program, for its error messages. Those
 # would name the person who built it, so they are replaced with plain ones.
@@ -31,11 +49,23 @@ done
 
 APP="$ROOT/dist/Code Alert.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp .build/release/code-alert "$APP/Contents/MacOS/code-alert"
 cp ../app/target/native/release/code-alert-bridge "$APP/Contents/MacOS/code-alert-bridge"
 # The icon is drawn by scripts/make-icon.swift and kept in Resources.
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+
+# The updater (Shell MA15.6): Sparkle.framework, as the package's binary target unpacked it, copied
+# with ditto so its symbolic links and permissions survive. Its XPC services serve sandboxed apps
+# only, so they are left out.
+SPARKLE="$ROOT/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+if [ ! -d "$SPARKLE" ]; then
+  echo "Sparkle.framework is not at $SPARKLE; did swift build fetch the Sparkle package?" >&2
+  exit 1
+fi
+FRAMEWORK="$APP/Contents/Frameworks/Sparkle.framework"
+ditto "$SPARKLE" "$FRAMEWORK"
+rm -rf "$FRAMEWORK/XPCServices" "$FRAMEWORK"/Versions/*/XPCServices
 
 BUNDLE_ID=us.inagaki.code-alert
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' ../app/Cargo.toml | head -1)
@@ -56,9 +86,27 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Code Alert uses this only to bring the terminal tab of a session to the front when you click it.</string>
+  <key>SUEnableAutomaticChecks</key><false/>
+  <key>SUAllowsAutomaticUpdates</key><false/>
+  <key>SUAutomaticallyUpdate</key><false/>
+  <key>SUEnableSystemProfiling</key><false/>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
 </dict>
 </plist>
 PLIST
+
+# The feed's address is written once, as update::FEED in the engine; it is read from there.
+if [ -n "$UPDATE_KEY" ]; then
+  FEED=$(sed -n 's/^pub const FEED: &str = "\(https:\/\/[^"]*\)";$/\1/p' ../app/src/update.rs)
+  if [ -z "$FEED" ] || [ "$(printf '%s\n' "$FEED" | wc -l | tr -d ' ')" != 1 ]; then
+    echo "Could not read update::FEED from app/src/update.rs." >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $FEED" -c "Add :SUPublicEDKey string $UPDATE_KEY" \
+    "$APP/Contents/Info.plist"
+else
+  echo "No update key in $KEY_FILE: this copy cannot install updates from the app; it will offer the release page." >&2
+fi
 
 if [ -z "$CODE_ALERT_SIGN_IDENTITY" ]; then
   # Sign for this Mac only, so macOS remembers the permissions you grant it.
@@ -69,8 +117,13 @@ if [ -z "$CODE_ALERT_SIGN_IDENTITY" ]; then
   exit 0
 fi
 
-# A copy for other people: signed with the hardened runtime, the helper first and then the app
-# around it. Any failure from here on stops the build; a half-signed app must not be handed out.
+# A copy for other people: signed with the hardened runtime and a timestamp, each part by itself
+# and from the inside out (never --deep): Sparkle's Autoupdate program, its Updater.app, then the
+# framework, then the helper and the app around them. Any failure from here on stops the build;
+# a half-signed app must not be handed out.
+for part in "$FRAMEWORK/Versions/B/Autoupdate" "$FRAMEWORK/Versions/B/Updater.app" "$FRAMEWORK"; do
+  codesign --force --options runtime --timestamp --sign "$CODE_ALERT_SIGN_IDENTITY" "$part"
+done
 codesign --force --options runtime --timestamp --sign "$CODE_ALERT_SIGN_IDENTITY" \
   --identifier "$BUNDLE_ID.bridge" "$APP/Contents/MacOS/code-alert-bridge"
 codesign --force --options runtime --timestamp --sign "$CODE_ALERT_SIGN_IDENTITY" \
