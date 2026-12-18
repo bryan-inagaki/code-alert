@@ -373,6 +373,9 @@ private struct AboutTab: View {
                     .foregroundStyle(.secondary)
             }
             Section("Try it") {
+                LabeledContent("Go through setup again: connecting agents, sounds, and a short tour in the panel.") {
+                    Button("Show Setup Again") { model.send("setup_again") }
+                }
                 LabeledContent("Put a few made-up sessions in the panel to see how it looks.") {
                     Button("Show Sample Sessions") { model.send("show_samples") }
                     Button("Clear Them") { model.send("clear_samples") }

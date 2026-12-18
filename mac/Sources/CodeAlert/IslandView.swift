@@ -151,14 +151,31 @@ struct LogoBars: View {
 
 struct OpenPanel: View {
     @ObservedObject var model: AppModel
+    /// Heights of what the list reports: its own contents, and setup's title and bottom row,
+    /// which stay in view above and below it (Shell MA17.2).
+    @State private var listHeight: CGFloat = 40
+    @State private var titleHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
 
     var body: some View {
         let s = model.snap
+        // The step itself, while setup runs and is not aside (MA17.1).
+        let step = s.setup.flatMap { $0.aside ? nil : $0 }
         VStack(spacing: 0) {
             HeaderView(model: model)
                 .frame(height: model.headerHeight)
+            if let step {
+                SetupTitle(model: model, setup: step)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { titleHeight = $0; report(step: true) }
+            }
             ScrollView(.vertical) {
                 VStack(alignment: .leading, spacing: 7) {
+                    if let setup = s.setup, setup.aside {
+                        SetupAsideLine(model: model, setup: setup)
+                    }
+                    if let step {
+                        SetupContent(model: model, setup: step)
+                    }
                     if let empty = s.empty {
                         EmptyCard(model: model, empty: empty)
                     }
@@ -167,7 +184,8 @@ struct OpenPanel: View {
                     }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                    model.contentHeight = max(height, 40)
+                    listHeight = max(height, 40)
+                    report(step: step != nil)
                 }
             }
             .scrollBounceBehavior(.basedOnSize)
@@ -176,7 +194,17 @@ struct OpenPanel: View {
             .padding(.horizontal, 10)
             .padding(.top, 2)
             .padding(.bottom, 10)
+            if let step {
+                SetupFooter(model: model, setup: step)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0; report(step: true) }
+            }
         }
+        .onChange(of: step == nil) { _, none in report(step: !none) }
+    }
+
+    /// The height the list wants: its contents, and with a step showing, the step's title and bottom row.
+    private func report(step: Bool) {
+        model.contentHeight = listHeight + (step ? titleHeight + footerHeight : 0)
     }
 }
 
@@ -260,7 +288,7 @@ struct IconButton: View {
     }
 }
 
-/// Shown when no agent is running, or when agents were found that are not connected yet.
+/// Shown when no agent is running and setup is not.
 struct EmptyCard: View {
     @ObservedObject var model: AppModel
     let empty: EmptyState
@@ -268,24 +296,8 @@ struct EmptyCard: View {
     var body: some View {
         let size = model.textSize
         VStack(alignment: .leading, spacing: 6) {
-            if empty.connect {
-                Text("Connect your coding agents").font(.system(size: size + 1, weight: .semibold)).foregroundStyle(Ink.text)
-                Text("Found on this Mac: \(empty.found.joined(separator: ", ")). Connecting adds a small hook entry to each one's settings, with a backup first. You can remove it again in Settings.")
-                    .font(.system(size: small(size - 1)))
-                    .foregroundStyle(Ink.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-                HStack(spacing: 8) {
-                    Button("Connect them") { model.send("set_up_agents") }
-                        .buttonStyle(PillButtonStyle(fill: Ink.mint, text: Ink.ink))
-                    Button("Choose…") { model.send("open_settings") }
-                        .buttonStyle(PillButtonStyle(fill: Ink.cardHover, text: Ink.text, outline: Ink.line))
-                    Button("Not now") { model.send("skip_set_up") }
-                        .buttonStyle(QuietButtonStyle())
-                }
-            } else {
-                Text("No agents running").font(.system(size: size + 1, weight: .semibold)).foregroundStyle(Ink.text)
-                Text("Start one in your terminal and it will show up here.").font(.system(size: small(size - 1))).foregroundStyle(Ink.dim)
-            }
+            Text("No agents running").font(.system(size: size + 1, weight: .semibold)).foregroundStyle(Ink.text)
+            Text("Start one in your terminal and it will show up here.").font(.system(size: small(size - 1))).foregroundStyle(Ink.dim)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
