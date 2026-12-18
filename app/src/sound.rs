@@ -26,7 +26,7 @@ pub fn sound_file(name: &str) -> Option<std::path::PathBuf> {
     if name.is_empty() || name == "Off" || name.contains('/') || name.contains("..") {
         return None;
     }
-    if let Some((_, file, sound)) = OWN_SOUNDS.iter().find(|(n, ..)| *n == name) {
+    if let Some((_, file, sound, _)) = OWN_SOUNDS.iter().find(|(n, ..)| *n == name) {
         let dir = std::env::temp_dir().join("code-alert-sounds");
         let p = dir.join(file);
         if std::fs::read(&p).map(|there| there != *sound).unwrap_or(true) {
@@ -76,7 +76,7 @@ mod tests {
             let name = s.sounds[*moment].as_str();
             assert!(name == "Off" || OWN_SOUNDS.iter().any(|(n, ..)| *n == name) || SYSTEM_SOUNDS.contains(&name), "{moment}: {name}");
         }
-        for (name, _, sound) in OWN_SOUNDS {
+        for (name, _, sound, _) in OWN_SOUNDS {
             assert!(!SYSTEM_SOUNDS.contains(name));
             assert_eq!(std::fs::read(sound_file(name).unwrap()).unwrap(), *sound);
             assert_eq!(&sound[..4], b"RIFF");

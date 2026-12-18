@@ -381,7 +381,40 @@ pub struct SetupView {
     pub count: usize,
     /// A real request waits on a card, so setup is one line above the list (PN14.8).
     pub aside: bool,
+    /// `connect`: every agent found on this Mac, as Settings lists it (PN14.5).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<AgentRow>>,
+    /// `connect` with no agent found: the names of all agents Code Alert works with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported: Option<Vec<String>>,
+    /// `sounds`: the four moments (PN14.6).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub moments: Option<Vec<SetupMoment>>,
+    /// `sounds`: the sounds switch and the volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sounds_on: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume: Option<f32>,
+    /// `behaviour`: the two opening switches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expand_for_attention: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expand_when_done: Option<bool>,
 }
+
+/// One moment on the `sounds` step.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SetupMoment {
+    pub moment: &'static str,
+    pub label: &'static str,
+    /// The sound now set for it.
+    pub sound: String,
+    /// What the sound means, when it is one of the app's own.
+    pub meaning: Option<&'static str>,
+}
+
+/// The moments the `sounds` step lists, in order (PN14.6).
+const SETUP_MOMENTS: [&str; 4] = ["needs_you", "finished", "finished_long", "error"];
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct AgentRow {
@@ -793,7 +826,50 @@ impl Engine {
         let at = self.setup?;
         // Only a real request steps setup aside; the tour's own sample does not.
         let aside = self.store.sessions.iter().any(|s| !s.sample && s.pending.is_some());
-        Some(SetupView { step: SETUP_STEPS[at], number: at + 1, count: SETUP_STEPS.len(), aside })
+        let step = SETUP_STEPS[at];
+        let mut view = SetupView {
+            step,
+            number: at + 1,
+            count: SETUP_STEPS.len(),
+            aside,
+            agents: None,
+            supported: None,
+            moments: None,
+            sounds_on: None,
+            volume: None,
+            expand_for_attention: None,
+            expand_when_done: None,
+        };
+        match step {
+            "connect" => {
+                let rows = self.agent_rows();
+                if rows.is_empty() {
+                    view.supported = Some(AGENTS.iter().map(|a| a.name.to_string()).collect());
+                }
+                view.agents = Some(rows);
+            }
+            "sounds" => {
+                view.moments = Some(
+                    SETUP_MOMENTS
+                        .iter()
+                        .filter_map(|m| {
+                            let (moment, label, _) = SOUND_MOMENTS.iter().find(|(k, ..)| k == m)?;
+                            let sound = self.settings.sounds.get(*moment).cloned().unwrap_or_else(|| "Off".to_string());
+                            let meaning = OWN_SOUNDS.iter().find(|(n, ..)| *n == sound).map(|(.., meaning)| *meaning);
+                            Some(SetupMoment { moment, label, sound, meaning })
+                        })
+                        .collect(),
+                );
+                view.sounds_on = Some(self.settings.sounds_on);
+                view.volume = Some(self.settings.volume);
+            }
+            "behaviour" => {
+                view.expand_for_attention = Some(self.settings.expand_for_attention);
+                view.expand_when_done = Some(self.settings.expand_when_done);
+            }
+            _ => {}
+        }
+        Some(view)
     }
 
     fn check_hooks(&mut self, now: Instant) {
@@ -1663,8 +1739,9 @@ impl Engine {
         }
     }
 
-    fn agents_view(&self) -> AgentsView {
-        let found = AGENTS
+    /// Every agent found on this Mac, as Settings lists it.
+    fn agent_rows(&self) -> Vec<AgentRow> {
+        AGENTS
             .iter()
             .filter_map(|spec| {
                 let status = self.statuses.get(spec.id)?;
@@ -1692,7 +1769,11 @@ impl Engine {
                     note: self.notes.get(spec.id).cloned(),
                 })
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn agents_view(&self) -> AgentsView {
+        let found = self.agent_rows();
         let absent = AGENTS.iter().filter(|a| !found.iter().any(|f| f.id == a.id)).map(|a| a.name.to_string()).collect();
         let home = &self.home;
         AgentsView {
@@ -2744,5 +2825,170 @@ mod setup_tests {
         e.store.apply(&env, 1, &Settings::default(), now);
         let setup = e.snapshot(now).setup.unwrap();
         assert_eq!((setup.step, setup.aside), ("connect", true));
+    }
+
+    fn go_to(e: &mut Engine, name: &str, now: Instant) -> Snapshot {
+        let mut snap = e.update(Input::default(), now);
+        for _ in 0..SETUP_STEPS.len() {
+            if step(&snap) == Some(name) {
+                break;
+            }
+            snap = act(e, Act::SetupNext, now);
+        }
+        assert_eq!(step(&snap), Some(name));
+        snap
+    }
+
+    fn broken_claude(home: &Path) {
+        std::fs::write(home.join(agents::find("claude").unwrap().target), "{ not json").unwrap();
+    }
+
+    const CONNECTED: &str = "Connected. Restart sessions that are already running so they pick it up.";
+
+    #[test]
+    fn connect_lists_every_agent_found_in_settings_order_and_shows_the_note_after_a_connect() {
+        let now = Instant::now();
+        // Found in the reverse of Settings order on purpose: the list follows AGENTS.
+        let home = home_with("conn-list", &["codex", "claude"]);
+        let mut e = live(&home, true, now);
+        let snap = go_to(&mut e, "connect", now);
+        let setup = snap.setup.unwrap();
+        let rows = setup.agents.expect("connect carries the agents");
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["claude", "codex"]);
+        assert!(rows.iter().all(|r| r.status == "missing" && r.note.is_none()));
+        assert!(setup.supported.is_none(), "agents were found");
+
+        let snap = act(&mut e, Act::Connect { id: "claude".into() }, now);
+        let rows = snap.setup.unwrap().agents.unwrap();
+        assert_eq!((rows[0].status, rows[0].note.as_deref()), ("installed", Some(CONNECTED)));
+        assert_eq!((rows[1].status, rows[1].note.as_deref()), ("missing", None));
+
+        // Connecting what is connected changes nothing, and still says so.
+        let snap = act(&mut e, Act::Connect { id: "claude".into() }, now);
+        let rows = snap.setup.unwrap().agents.unwrap();
+        assert_eq!((rows[0].status, rows[0].note.as_deref()), ("installed", Some("Already connected.")));
+
+        let snap = act(&mut e, Act::ConnectAll, now);
+        let rows = snap.setup.unwrap().agents.unwrap();
+        assert!(rows.iter().all(|r| r.status == "installed" && r.note.is_some()));
+    }
+
+    #[test]
+    fn a_connect_that_fails_leaves_the_row_broken_with_its_note() {
+        let now = Instant::now();
+        let home = home_with("conn-broken", &["claude", "codex"]);
+        broken_claude(&home);
+        let mut e = live(&home, true, now);
+        go_to(&mut e, "connect", now);
+        let snap = act(&mut e, Act::Connect { id: "claude".into() }, now);
+        let rows = snap.setup.unwrap().agents.unwrap();
+        assert_eq!(rows[0].status, "broken");
+        assert!(rows[0].note.as_ref().is_some_and(|n| !n.is_empty()));
+        assert_ne!(rows[1].status, "broken");
+    }
+
+    #[test]
+    fn with_no_agent_found_connect_is_empty_and_names_every_agent_and_next_still_works() {
+        let now = Instant::now();
+        let home = home_with("conn-none", &[]);
+        let mut e = live(&home, true, now);
+        let snap = go_to(&mut e, "connect", now);
+        let setup = snap.setup.unwrap();
+        assert_eq!(setup.agents, Some(vec![]));
+        let all: Vec<String> = AGENTS.iter().map(|a| a.name.to_string()).collect();
+        assert_eq!(setup.supported, Some(all));
+        assert_eq!(step(&act(&mut e, Act::SetupNext, now)), Some("sounds"));
+    }
+
+    #[test]
+    fn only_the_connect_step_carries_the_agents() {
+        let now = Instant::now();
+        let home = home_with("conn-only", &["claude"]);
+        let mut e = live(&home, true, now);
+        for name in SETUP_STEPS {
+            let setup = go_to(&mut e, name, now).setup.unwrap();
+            assert_eq!(setup.agents.is_some(), name == "connect", "{name}");
+            assert_eq!(setup.moments.is_some(), name == "sounds", "{name}");
+            assert_eq!(setup.sounds_on.is_some() && setup.volume.is_some(), name == "sounds", "{name}");
+            assert_eq!(setup.expand_for_attention.is_some() && setup.expand_when_done.is_some(), name == "behaviour", "{name}");
+        }
+    }
+
+    #[test]
+    fn sounds_lists_the_four_moments_with_their_sound_and_meaning() {
+        let now = Instant::now();
+        let home = home_with("sounds", &[]);
+        let mut e = live(&home, true, now);
+        let setup = go_to(&mut e, "sounds", now).setup.unwrap();
+        let moments = setup.moments.unwrap();
+        let got: Vec<(&str, &str, &str, Option<&str>)> =
+            moments.iter().map(|m| (m.moment, m.label, m.sound.as_str(), m.meaning)).collect();
+        assert_eq!(
+            got,
+            [
+                ("needs_you", "Needs you", "Knock knock", Some("Two knocks that go up and stay up: something is waiting for you.")),
+                ("finished", "Finished", "Done", Some("A light touch that settles down: the turn is finished.")),
+                ("finished_long", "Long task finished", "Big finish", Some("Three chords that come home: a long task is finished.")),
+                ("error", "Error", "Alarm chord", Some("A rough chord that does not resolve: something broke.")),
+            ]
+        );
+        assert_eq!((setup.sounds_on, setup.volume), (Some(true), Some(Settings::default().volume)));
+    }
+
+    #[test]
+    fn every_own_sound_has_its_sentence_and_the_sounds_that_are_not_the_apps_have_none() {
+        let sentences: Vec<(&str, &str)> = OWN_SOUNDS.iter().map(|(n, _, _, m)| (*n, *m)).collect();
+        assert_eq!(
+            sentences,
+            [
+                ("Done", "A light touch that settles down: the turn is finished."),
+                ("Big finish", "Three chords that come home: a long task is finished."),
+                ("Knock knock", "Two knocks that go up and stay up: something is waiting for you."),
+                ("Alarm chord", "A rough chord that does not resolve: something broke."),
+                ("Wave", "A swell into an open chord: the agent is tidying its memory."),
+                ("Hello", "Three light steps up: Code Alert has started."),
+            ]
+        );
+        let now = Instant::now();
+        let home = home_with("sounds-other", &[]);
+        let mut e = live(&home, true, now);
+        let mut s = e.update(Input::default(), now).settings;
+        s.sounds.insert("needs_you".into(), "Glass".into());
+        s.sounds.insert("finished".into(), "Off".into());
+        s.sounds.insert("error".into(), "Wave".into());
+        act(&mut e, Act::SetSettings { settings: Box::new(s) }, now);
+        let moments = go_to(&mut e, "sounds", now).setup.unwrap().moments.unwrap();
+        let got: Vec<(&str, Option<&str>)> = moments.iter().map(|m| (m.sound.as_str(), m.meaning)).collect();
+        assert_eq!(got[0], ("Glass", None));
+        assert_eq!(got[1], ("Off", None));
+        assert_eq!(got[2], ("Big finish", Some("Three chords that come home: a long task is finished.")));
+        assert_eq!(got[3], ("Wave", Some("A swell into an open chord: the agent is tidying its memory.")));
+    }
+
+    #[test]
+    fn the_switches_and_volume_change_through_set_settings_and_a_try_plays_with_sounds_off() {
+        let now = Instant::now();
+        let home = home_with("switches", &[]);
+        let mut e = live(&home, true, now);
+        go_to(&mut e, "sounds", now);
+        let mut s = e.update(Input::default(), now).settings;
+        s.sounds_on = false;
+        s.volume = 0.25;
+        let setup = act(&mut e, Act::SetSettings { settings: Box::new(s) }, now).setup.unwrap();
+        assert_eq!((setup.sounds_on, setup.volume), (Some(false), Some(0.25)));
+        assert_eq!(step(&e.update(Input::default(), now)), Some("sounds"));
+        let snap = act(&mut e, Act::TestSound { name: "Done".into() }, now);
+        assert_eq!(snap.sounds.len(), 1, "a try plays with sounds switched off");
+        assert!(snap.sounds[0].path.ends_with("done.wav") && snap.sounds[0].volume == 0.25);
+
+        go_to(&mut e, "behaviour", now);
+        let mut s = e.update(Input::default(), now).settings;
+        let (a, d) = (s.expand_for_attention, s.expand_when_done);
+        s.expand_for_attention = !a;
+        s.expand_when_done = !d;
+        let setup = act(&mut e, Act::SetSettings { settings: Box::new(s) }, now).setup.unwrap();
+        assert_eq!((setup.expand_for_attention, setup.expand_when_done), (Some(!a), Some(!d)));
+        assert!(saved(&home).expand_for_attention == !a && saved(&home).expand_when_done == !d);
     }
 }
