@@ -9,7 +9,7 @@
 - **ST1.6 Times out of range.** A length of time from the file (`hover_delay`, `done_dwell`) is used as no less than 0 and no more than an hour, and as 0 when it is not a number a clock can hold. A value like that never stops the app.
 - **ST1.3 Missing and unknown fields.** A field missing from the file takes its default (ST2). A field the app does not know is ignored, and is gone from the file after the next save.
 - **ST1.4 Saving.** The whole file is written after every change, as indented JSON. The `.code-alert` folder is made if needed. The text is written to `settings.json.tmp` and then renamed over `settings.json`, so the file is never half written. A save that fails is ignored and the change stays in effect until the app quits.
-- **ST1.5 Applying a change.** The Settings window sends the complete set of settings on every change. The engine takes it as it is, without checking ranges, and saves only when it differs from what it holds. The values listed in ST2 are what the window offers; a file edited by hand can hold others.
+- **ST1.5 Applying a change.** The Settings window sends the complete set of settings on every change. The engine takes it as it is, without checking ranges, except `update_skipped`, which keeps the value the engine had, and saves only when it differs from what it holds. The values listed in ST2 are what the window offers; a file edited by hand can hold others.
 - **ST1.6 Pictures.** When the app is started to make a picture, the file is neither read nor written and every setting has its default.
 - **ST1.7 Earlier default sounds.** `sound_set` records which set of default sounds the file has been moved to; the current set is 3, and a file without the field counts as set 0. On loading a file below set 2:
   - When `sounds` has no `finished_long` entry, one is added: the sound chosen for `finished` when there is one and it is not `Glass`, otherwise `Big finish`. Then `needs_you` changes from `Ping` to `Knock knock`, `finished` from `Glass` to `Done`, and `error` from `Basso` to `Alarm chord`.
@@ -24,7 +24,8 @@
 
 | Name in the file | Default | Offered values | What it does |
 |---|---|---|---|
-| `onboarded` | `false` | set by the app | The first-run offer to connect agents was taken or skipped. See "Agents and hooks". |
+| `onboarded` | `false` | set by the app | The guided setup was finished or skipped. See Panel PN14. |
+| `update_skipped` | empty | set by the app | The newer version whose notice the person put off with `Later` (ST8.6). Only the engine changes it (ST1.5). |
 | `expand_on_hover` | `true` | on, off | Expand on hover: the panel opens when the pointer rests on the pill. |
 | `hover_delay` | `0.15` | 0 to 1 second, in steps of 0.05 | How long the pointer must rest before the panel opens. Offered only while `expand_on_hover` is on. |
 | `collapse_on_leave` | `true` | on, off | The panel closes when the pointer leaves it. |
@@ -65,7 +66,7 @@
 
 ## ST3. Sounds and moments
 
-- **ST3.1 Moments.** A moment is a kind of event a sound can be chosen for. There are eight. What makes each one happen in a session belongs to "Sessions".
+- **ST3.1 Moments.** A moment is a kind of event a sound can be chosen for. There are nine. What makes each one happen in a session belongs to "Sessions".
 
 | Moment | Shown as | When | Default sound |
 |---|---|---|---|
@@ -84,6 +85,13 @@
 - **ST3.4 Finding a sound by name.** A name is looked up among the app's own sounds first, then as a file of ST3.3. An empty name, `Off`, a name containing `/` or `..`, and a name for which no file exists give no sound. The person cannot choose a sound file of their own: a name never leads outside the app's own sounds and `/System/Library/Sounds`.
 - **ST3.5 Sound files.** Every file in `app/assets/sounds` is a WAV file with one channel, 16 bits and 44,100 samples a second. Each starts with at least 80 ms of silence and ends with at least 300 ms of silence, so a player that garbles the first instant or drops the last one does not clip the sound.
 - **ST3.6 The recipe.** `python3 scripts/make-sounds.py FOLDER`, run from `app`, computes all six sounds and writes them to FOLDER with that silence at both ends. The files in `app/assets/sounds` are the ones the app plays.
+- **ST3.7 What each of the app's sounds means.** One sentence per sound, kept with the sound in `OWN_SOUNDS` and shown in setup (Panel PN14.6):
+  - `Knock knock`: `Two knocks that go up and stay up: something is waiting for you.`
+  - `Done`: `A light touch that settles down: the turn is finished.`
+  - `Big finish`: `Three chords that come home: a long task is finished.`
+  - `Alarm chord`: `A rough chord that does not resolve: something broke.`
+  - `Wave`: `A swell into an open chord: the agent is tidying its memory.`
+  - `Hello`: `Three light steps up: Code Alert has started.`
 
 ## ST4. Playing a sound
 
@@ -96,7 +104,7 @@
 
 ## ST5. Reminders
 
-- **ST5.1 When.** With `reminder_minutes` above 0, a request that has been on its session's card for at least that many minutes plays the `reminder` moment. The time counts from when the request took the card, so a request queued behind another starts counting when its turn comes.
+- **ST5.1 When.** With `reminder_minutes` above 0, a request that has been on its session's card for at least that many minutes plays the `reminder` moment. The request of the setup tour (Panel PN14.7) never does. The time counts from when the request took the card, so a request queued behind another starts counting when its turn comes.
 - **ST5.2 Once per request.** A request is reminded about once. There is no repeat, however long it goes on waiting.
 - **ST5.3 Checked each second.** Waiting requests are checked at most once a second. Several requests that come due in the same check play one sound.
 - **ST5.4 Same rules as any moment.** The reminder is held back by everything in ST4.1. A request whose reminder was held back that way still counts as reminded.
@@ -120,18 +128,39 @@
 
 ## ST7. The Settings window
 
-- **ST7.1 Opening.** "Settings" in the menu bar item's menu, the settings button in the open panel and "Choose…" on the first-run card each open the window, titled "Code Alert Settings". Opening it makes Code Alert the active app and reads each agent's connection status afresh. One window exists at a time; opening it again brings it forward.
+- **ST7.1 Opening.** "Settings" in the menu bar item's menu and the settings button in the open panel each open the window, titled "Code Alert Settings". Opening it makes Code Alert the active app and reads each agent's connection status afresh. One window exists at a time; opening it again brings it forward.
 - **ST7.2 At once.** Every change takes effect and is saved at once (ST1.4, ST1.5). There is no Save or Cancel.
 - **ST7.3 Agents tab.** Lists the supported agents found on this Mac with their connection status, and offers Connect, Disconnect, Repair or Try Again for each, "Connect All", and "Remove Everything Code Alert Added…", which asks first. Holds the `auto_repair`, `native_approvals` and `cursor_answers` switches. See "Agents and hooks". This is the tab the window opens on.
 - **ST7.4 Panel tab.** Holds `max_width`, `max_height`, `text_size`; `expand_on_hover`, `hover_delay`, `collapse_on_leave`, `expand_for_attention`, `expand_when_done`, `done_dwell`, `smart_suppression`, `hide_when_idle`; `click_to_jump`, `title_project`, `model_tag`, `show_subagents`, `idle_cleanup_minutes`; `notch_width_adjust` and `notch_height_adjust`.
 - **ST7.5 Sounds tab.** Holds `sounds_on` and `volume`; one row per moment with a list to choose from (`Off`, the app's own sounds, the Mac's sounds) and a play button (ST4.5); `quiet_hours` with `quiet_from` and `quiet_until`; and `reminder_minutes`, `long_task_minutes` and `stall_minutes`.
 - **ST7.6 Shortcuts tab.** Holds the `shortcuts_on` switch and lists the four shortcuts of ST6.1. The keys cannot be changed.
-- **ST7.7 About tab.** Shows the version; when a newer one is known (ST8.4), a line naming it with a button that opens its page; the `check_for_updates` switch; and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".
+- **ST7.7 About tab.** Offers "Show Setup Again", which sends `setup_again` (Panel PN14.9). Shows the version; when a newer one is known (ST8.4), a line naming it with a button that opens its page; the `check_for_updates` switch; a `Check Now` button with the state of the latest look (ST8.7); and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".
 
 ## ST8. Updates
 
-- **ST8.1 Who looks.** Only a copy that a person started (Shell MA1.3, `greet`) with `check_for_updates` on looks for a newer version. A copy started for a picture or a recording never does, and neither does one that is not live.
-- **ST8.2 When.** The engine asks for a look by putting the address in the snapshot's `check_update`, once: at the first snapshot, and again a day after the last answer. Having asked, it does not ask again for an hour, so that a look that got no answer is tried again then. `next_wake_ms` covers the wait.
-- **ST8.3 What is asked.** The address is fixed in the engine (`update::LATEST`, GitHub's "latest release" for this project). The app sends a plain request for it, with no cookies, nothing stored and nothing that says who is asking, and reports the release's tag name back with the action `latest_release`; when it could not get one (no network, another status than 200, an answer of a megabyte or more, a name longer than 40 characters) it reports an empty name. An empty name changes nothing that is known.
+- **ST8.1 Who looks.** Only a copy that a person started (Shell MA1.3, `greet`) looks for a newer version: by itself while `check_for_updates` is on (ST8.2), and when the person asks, whatever that switch says (ST8.7). A copy started for a picture or a recording never does, and neither does one that is not live.
+- **ST8.2 When.** While `check_for_updates` is on, the engine asks for a look by putting the address in the snapshot's `check_update`, once: at the first snapshot, and again a day after the last answer. Having asked, it does not ask again for an hour, so that a look that got no answer is tried again then. One look is out at a time: while a look asked for in the last 30 seconds has no answer, neither the day's turn nor `Check Now` asks for another, and its answer serves both. `next_wake_ms` covers each of these waits (Panel PN1.5).
+- **ST8.3 What is asked.** The address is fixed in the engine (`update::LATEST`, GitHub's "latest release" for this project). The app sends a plain request for it, with no cookies, nothing stored and nothing that says who is asking, and reports the release's tag name back with the action `latest_release`; when it could not get one (no network, another status than 200, an answer of a megabyte or more, a name longer than 40 characters) it reports an empty name. An empty name changes nothing that is known. A look the person asked for is the same request to the same address.
 - **ST8.4 What counts as newer.** A tag is a version when, after an optional leading `v`, it is two to four whole numbers of at most six digits joined by dots, and nothing else. It is newer when its numbers, compared one by one with a missing number counting as 0, are greater than this copy's own version. A tag that is not a version, the same version and an older one are no news, and take away any news there was.
-- **ST8.5 What is shown.** While a newer version is known and `check_for_updates` is on, the snapshot carries `update` with that version and the page to open. The page is fixed in the engine (`update::PAGE`) and is never taken from the answer. The open panel's top row and the About tab say that the version is available and open that page on a click. Nothing is downloaded or installed by the app, no sound plays, and the panel does not open for it.
+- **ST8.5 What is shown.** While a newer version is known, the snapshot carries `update` with that `version`, this copy's own version as `current`, the page to open as `url`, and `card`. The page is fixed in the engine (`update::PAGE`) and is never taken from the answer. The About tab says that the version is available and opens that page on a click. `card` is true when all of these hold: `check_for_updates` is on; the version is newer, by ST8.4's comparison, than the one in `update_skipped` (an `update_skipped` that is empty or not a version counts as none); setup is not running (Panel PN14.1); and no request is waiting on a session's card. While it is true the open panel shows the update notice at its bottom (Shell MA18). The closed pill shows nothing about a newer version. Nothing is downloaded or installed by the app, no sound plays, the panel does not open for it, and the notice alone is not something to open for (Panel PN3.2).
+- **ST8.6 Later.** The action `update_later` carries the `version` the notice showed. When that is the newer version now known, the engine saves it as `update_skipped`; otherwise the action does nothing. The notice is then not shown for that version or an older one, in this run or a later one, and is shown again when a version newer than it is known. The About tab still names the version. `update_skipped` is kept as it is while no newer version is known.
+- **ST8.7 Check Now.** The action `check_update_now` asks for a look at once, in any live copy a person started: unless a look is already out (ST8.2), the address goes in the next snapshot's `check_update`. In any other copy it does nothing. From the first such action the snapshot carries `update_check`, the state of the latest look: `checking` from the action until an answer comes or 30 seconds pass; `failed` when the 30 seconds passed or the answer's name was empty; `newer` when the answer was a newer version; `current` for any other answer (ST8.4). Every later answer, to a look of either kind and also one that comes after the 30 seconds, sets it again by the same rules, so the About tab and the news never disagree. The About tab shows, beside the button: `Checking…`; `Code Alert VERSION is up to date.` with this copy's version; nothing more than the line of ST7.7 for `newer`; `Couldn't check. Try again later.` The button is dimmed while `checking`, and that is the only time a press does nothing. The result is not kept across a quit. A `failed` look takes away no news there was.
+- **ST8.8 Pictures.** In demo mode the demo name `update` shows the open panel of `calm` with the notice for a made-up newer version (Panel PN13.2). Nothing is asked of the network.
+
+**Must do:**
+
+- When a newer version is known and `check_for_updates` is on, the open panel shows a notice at its bottom that names the new version and this copy's own, with `Later` and `Get it`, except after `Later` for that version, while setup is running, and while a request is waiting.
+- `Get it` opens the fixed release page in the browser. Nothing is downloaded or installed by the app.
+- `Later` hides the notice for that version and any older one, across a quit, until a still newer version is released. About keeps naming the version.
+- The notice stays in view at the bottom of the open panel however long the session list is; the list scrolls above it.
+- The closed pill, the top row, sounds and the panel opening by itself are unchanged by a newer version: the top row no longer names it.
+- `Check Now` in About looks at once, also with `check_for_updates` off, and says `Checking…`, then that this copy is up to date, that a version is available, or that it couldn't check.
+- A look asked for by hand sends the same request as the daily one: the fixed address, nothing about the person.
+- No notice is shown in a recording or in a picture other than `--demo update`, and a waiting approval or question has the whole panel as before.
+
+**May miss:**
+
+- `Later` cannot be undone except by a newer release; About still offers the page.
+- The result of `Check Now` is not kept across a quit.
+- There is no way to hide the notice for a few days only.
+- A click aimed at the last row can land on the notice when the list changes height at that moment, and a click aimed at the notice can land on a card that takes its place when a request arrives at that moment.

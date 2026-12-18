@@ -69,7 +69,7 @@
 - **SE5.10 Compacting.** A compact start event remembers the phase the session was in (unless it is already Compacting) and sets Compacting. It plays the sound `compacting` only when the payload's `trigger` is `auto`. A compact end event sets the remembered phase again, except that a remembered working phase becomes the resting phase of SE8.5.
 - **SE5.11 A request wins.** After every event, a session with a request on its card is in the phase of that request: NeedsApproval for an approval, Question for a question, PlanReview for a plan.
 - **SE5.12 Status line.** The status text of each phase is: Ready `Ready`; Thinking `Thinking`; Tool the tool line; Subagents `Waiting for 1 subagent` or `Waiting for N subagents`; NeedsApproval `Needs your approval`; Question `Has a question for you`; PlanReview `Has a plan to review`; Attention the status detail on one line, at most 90 characters, or `Waiting for you` when there is none; Compacting `Tidying its memory`; Done `Finished`; Failed `Error: ` and the status detail on one line, at most 80 characters, or `Stopped with an error` when there is none. A sample session's status starts with `Sample · ` (see Approvals AP3.1).
-- **SE5.13 List order.** Sessions with a request on the card are listed first (see Approvals AP2.6). The others follow in this order: Attention; Failed; Done with the unread mark; working; Done without the mark; Ready. Within a group the session heard from most recently is first.
+- **SE5.13 List order.** The order in which sessions are listed is Panel PN4.1.
 
 ## SE6. Tool line and message
 

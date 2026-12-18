@@ -18,14 +18,14 @@ pub const SOUND_MOMENTS: &[(&str, &str, &str)] = &[
     ("app_start", "App start", "Code Alert was started"),
 ];
 
-/// Code Alert's own sounds: the name shown in the settings, and the file.
-pub const OWN_SOUNDS: &[(&str, &str, &[u8])] = &[
-    ("Done", "done.wav", include_bytes!("../assets/sounds/done.wav")),
-    ("Big finish", "big-finish.wav", include_bytes!("../assets/sounds/big-finish.wav")),
-    ("Knock knock", "knock-knock.wav", include_bytes!("../assets/sounds/knock-knock.wav")),
-    ("Alarm chord", "alarm-chord.wav", include_bytes!("../assets/sounds/alarm-chord.wav")),
-    ("Wave", "wave.wav", include_bytes!("../assets/sounds/wave.wav")),
-    ("Hello", "hello.wav", include_bytes!("../assets/sounds/hello.wav")),
+/// Code Alert's own sounds: the name shown in the settings, the file, its bytes, and what it means (shown in setup).
+pub const OWN_SOUNDS: &[(&str, &str, &[u8], &str)] = &[
+    ("Done", "done.wav", include_bytes!("../assets/sounds/done.wav"), "A light touch that settles down: the turn is finished."),
+    ("Big finish", "big-finish.wav", include_bytes!("../assets/sounds/big-finish.wav"), "Three chords that come home: a long task is finished."),
+    ("Knock knock", "knock-knock.wav", include_bytes!("../assets/sounds/knock-knock.wav"), "Two knocks that go up and stay up: something is waiting for you."),
+    ("Alarm chord", "alarm-chord.wav", include_bytes!("../assets/sounds/alarm-chord.wav"), "A rough chord that does not resolve: something broke."),
+    ("Wave", "wave.wav", include_bytes!("../assets/sounds/wave.wav"), "A swell into an open chord: the agent is tidying its memory."),
+    ("Hello", "hello.wav", include_bytes!("../assets/sounds/hello.wav"), "Three light steps up: Code Alert has started."),
 ];
 
 /// What these moments played before Code Alert had its own sounds, and what they play now.
@@ -44,8 +44,10 @@ pub const SYSTEM_SOUNDS: &[&str] = &[
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    /// The first-run card was dismissed or agents were set up.
+    /// The guided setup was finished or skipped (Panel PN14.10), or an agent was connected outside it.
     pub onboarded: bool,
+    /// The newer version whose notice the person put off with `Later` (ST8.6). Only the engine changes it.
+    pub update_skipped: String,
 
     // ---- Panel ----
     pub expand_on_hover: bool,
@@ -133,6 +135,7 @@ impl Default for Settings {
         }
         Self {
             onboarded: false,
+            update_skipped: String::new(),
             expand_on_hover: true,
             hover_delay: 0.15,
             collapse_on_leave: true,

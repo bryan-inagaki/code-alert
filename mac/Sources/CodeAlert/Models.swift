@@ -155,12 +155,52 @@ struct Pill: Codable, Equatable {
 
 struct UpdateNote: Codable, Equatable {
     var version: String
+    /// This copy's own version.
+    var current: String
     var url: String
+    /// Show the update notice at the bottom of the open panel (Shell MA18).
+    var card: Bool
 }
 
 struct EmptyState: Codable, Equatable {
     var connect: Bool
     var found: [String]
+}
+
+/// One moment on setup's `sounds` step.
+struct SetupMoment: Codable, Equatable {
+    var moment: String
+    var label: String
+    /// The sound now set for it.
+    var sound: String
+    /// What the sound means, when it is one of the app's own.
+    var meaning: String?
+}
+
+/// The guided setup while it runs (engine.rs `SetupView`; Panel PN14.3). Each step's own data is
+/// there only on that step.
+struct SetupInfo: Codable, Equatable {
+    /// "welcome", "connect", "sounds", "behaviour" or "tour".
+    var step: String
+    /// Its number, from 1, and how many steps there are.
+    var number: Int
+    var count: Int
+    /// A real request waits on a card: setup is one line above the list (PN14.8).
+    var aside: Bool
+    /// `connect`: every agent found, as Settings lists them.
+    var agents: [AgentRow]?
+    /// `connect` with no agent found: the agents Code Alert works with.
+    var supported: [String]?
+    /// `sounds`.
+    var moments: [SetupMoment]?
+    var sounds_on: Bool?
+    var volume: Double?
+    /// `behaviour`.
+    var expand_for_attention: Bool?
+    var expand_when_done: Bool?
+    /// `tour`: the part it is at, and that part's caption.
+    var part: String?
+    var caption: String?
 }
 
 struct AgentRow: Codable, Equatable, Identifiable {
@@ -198,6 +238,8 @@ struct PlaySound: Codable, Equatable {
 /// The person's preferences, as kept in ~/.code-alert/settings.json (app/src/settings.rs).
 struct Settings: Codable, Equatable {
     var onboarded: Bool
+    /// The version whose notice was put off with "Later". Only the engine changes it.
+    var update_skipped: String
     var expand_on_hover: Bool
     var hover_delay: Double
     var collapse_on_leave: Bool
@@ -250,6 +292,8 @@ struct Snapshot: Codable, Equatable {
     var summary_need: Bool
     var pill: Pill?
     var empty: EmptyState?
+    /// The guided setup, while it runs; absent otherwise.
+    var setup: SetupInfo?
     var sessions: [Card]
     var flash: ReqId?
     var hotkeys_base: Bool
@@ -262,6 +306,8 @@ struct Snapshot: Codable, Equatable {
     var check_update: String?
     /// A newer version has been released.
     var update: UpdateNote?
+    /// How the latest look went, from the first "Check Now" on: "checking", "failed", "newer" or "current".
+    var update_check: String?
     var settings: Settings
     var agents: AgentsView
 }

@@ -28,6 +28,20 @@ pub fn newer(tag: &str, current: &str) -> Option<String> {
     (padded > old).then(|| new.iter().map(u32::to_string).collect::<Vec<_>>().join("."))
 }
 
+/// Whether `version` is past `skipped`, the version whose notice was put off with "Later": newer
+/// than it, or any version at all when `skipped` is empty or not a version (Settings ST8.5).
+pub fn past(version: &str, skipped: &str) -> bool {
+    numbers(skipped).is_none() || newer(version, skipped).is_some()
+}
+
+/// A version newer than `current`, for a picture of the notice (Settings ST8.8): the next minor one.
+pub fn made_up_newer(current: &str) -> String {
+    match numbers(current).as_deref() {
+        Some([major, minor, ..]) => format!("{major}.{}.0", minor.saturating_add(1)),
+        _ => "99.0.0".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,6 +65,24 @@ mod tests {
             "<b>9.9.9</b>",
         ] {
             assert_eq!(newer(odd, "0.1.0"), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn a_version_is_past_the_skipped_one_only_when_newer_and_a_skipped_one_that_is_no_version_counts_as_none() {
+        assert!(!past("0.3.0", "0.3.0"));
+        assert!(!past("0.2.0", "0.3.0"));
+        assert!(!past("0.3", "0.3.0"), "0.3 and 0.3.0 are the same");
+        assert!(!past("0.3.0", "v0.3"));
+        assert!(past("0.3.1", "0.3.0"));
+        assert!(past("0.3.0", ""));
+        assert!(past("0.3.0", "junk"));
+    }
+
+    #[test]
+    fn the_made_up_version_for_a_picture_is_newer() {
+        for current in ["0.1.1", "0.9.99", "1.0", "2.3.4.5"] {
+            assert!(newer(&made_up_newer(current), current).is_some(), "{current}");
         }
     }
 
