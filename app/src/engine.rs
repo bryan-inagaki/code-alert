@@ -36,8 +36,6 @@ const MANUAL_HOLD: Duration = Duration::from_secs(4);
 const IDLE_SIDE: f32 = 52.0;
 /// How long the panel stays open when the app starts: long enough to see that it did.
 const GREET: Duration = Duration::from_secs(4);
-/// The same, while setup runs: long enough to read its first step and reach it.
-const GREET_OFFER: Duration = Duration::from_secs(20);
 /// Time between checks that the hooks are still in place.
 const HOOK_CHECK: Duration = Duration::from_secs(20);
 /// How often the app is asked to look for a newer version, and how soon again when it got no answer.
@@ -596,6 +594,9 @@ pub struct Engine {
 
     open: bool,
     opened: Opened,
+    /// The open panel was opened on purpose for setup, or setup was moved in it: it stays open
+    /// until the person closes it (PN14.11).
+    kept: bool,
     hover_since: Option<Instant>,
     left_since: Option<Instant>,
     pin_until: Option<Instant>,
@@ -721,6 +722,7 @@ impl Engine {
             looked: false,
             open: false,
             opened: Opened::Manual,
+            kept: false,
             hover_since: None,
             left_since: None,
             pin_until: None,
@@ -860,6 +862,7 @@ impl Engine {
     }
 
     fn setup_next(&mut self, now: Instant) {
+        self.keep_for_setup();
         match self.setup {
             Some(at) if at + 1 < SETUP_STEPS.len() => self.set_step(Some(at + 1), now),
             Some(_) => self.finish_setup(now),
@@ -868,6 +871,7 @@ impl Engine {
     }
 
     fn setup_back(&mut self, now: Instant) {
+        self.keep_for_setup();
         if let Some(at) = self.setup {
             self.set_step(Some(at.saturating_sub(1)), now);
         }
@@ -887,8 +891,24 @@ impl Engine {
         self.set_step(Some(0), now);
         self.open = true;
         self.opened = Opened::Manual;
+        self.kept = true;
         self.pin_until = Some(now + MANUAL_HOLD);
         self.left_since = None;
+    }
+
+    /// A step moved in an open panel while setup runs makes the panel kept (PN14.11).
+    fn keep_for_setup(&mut self) {
+        if self.open && self.setup_running() {
+            self.kept = true;
+        }
+    }
+
+    /// Closes the panel by the person's hand, or because setup finished: ends any hold.
+    fn close(&mut self) {
+        self.open = false;
+        self.kept = false;
+        self.attention_dismissed = true;
+        self.pin_until = None;
     }
 
     /// Finishing or skipping: the person is set up, and a launch no longer starts setup.
@@ -896,6 +916,10 @@ impl Engine {
         self.set_step(None, now);
         self.settings.onboarded = true;
         self.save_settings();
+        // The panel was there for setup: it closes at once, kept or not (PN14.11).
+        if self.open {
+            self.close();
+        }
     }
 
     /// A request from a session that is not a sample waits on a card: setup steps aside (PN14.8).
@@ -973,6 +997,8 @@ impl Engine {
         if present && tour.part.lasts().is_some_and(|l| tour.spent >= l) {
             // Out of time. At `asks` the engine takes the request off the card itself.
             let next = match tour.part {
+                // Never into `asks` while aside: `working` starts again instead, quietly.
+                TourPart::Working if aside => TourPart::Working,
                 TourPart::Working => TourPart::Asks,
                 TourPart::Asks => TourPart::Done,
                 TourPart::Done | TourPart::End => TourPart::End,
@@ -1113,18 +1139,21 @@ impl Engine {
             }
             _ => self.opened = reason,
         }
+        if !self.open {
+            self.kept = false;
+        }
         self.open = true;
         self.left_since = None;
     }
 
     fn toggle(&mut self, now: Instant) {
         if self.open {
-            self.open = false;
-            self.attention_dismissed = true;
-            self.pin_until = None;
+            self.close();
         } else {
             self.open = true;
             self.opened = Opened::Manual;
+            // Opened by hand while setup runs: on purpose for it (PN14.11).
+            self.kept = self.setup_running();
             self.pin_until = Some(now + MANUAL_HOLD);
             self.left_since = None;
         }
@@ -1211,9 +1240,11 @@ impl Engine {
                 jump::jump(&ctx);
             }
         }
-        self.open = false;
-        self.attention_dismissed = true;
-        self.pin_until = None;
+        // Going to the tour's own session leaves the panel open (PN14.11, JP3.3).
+        let to_tour = self.tour.is_some() && ses.to_ref() == Self::tour_ref();
+        if !to_tour {
+            self.close();
+        }
     }
 
     fn act(&mut self, action: Act, now: Instant) {
@@ -1238,6 +1269,8 @@ impl Engine {
             Act::PassThrough { req } => {
                 // Only a request that was handed back has a prompt waiting in the terminal.
                 if self.press(Press::Click(req.to_ref(), Decision::PassThrough), now) {
+                    // The tour takes in the answer first, so that going there marks its finish seen.
+                    self.tick_tour(now);
                     self.jump(&SesId { key: req.key, sample: req.sample });
                 }
             }
@@ -1337,6 +1370,10 @@ impl Engine {
             }
             Act::ShowSamples => {
                 self.store.show_samples(demo_store(now));
+                // Not one of the ways of opening on purpose for setup (PN14.11).
+                if !self.open {
+                    self.kept = false;
+                }
                 self.open = true;
                 self.opened = Opened::Manual;
                 self.pin_until = Some(now + Duration::from_secs(8));
@@ -1409,7 +1446,9 @@ impl Engine {
         }
         self.open = true;
         self.opened = Opened::Done;
-        self.pin_until = Some(now + if self.setup_running() { GREET_OFFER } else { GREET });
+        // Opened at the start for setup: kept (PN14.11).
+        self.kept = self.setup_running();
+        self.pin_until = Some(now + GREET);
         self.left_since = None;
         if let Some((file, volume)) = self.sounds.pick("app_start", &self.settings) {
             self.play.push(PlaySound { path: file.display().to_string(), volume });
@@ -1459,6 +1498,7 @@ impl Engine {
                 if now.saturating_duration_since(since).as_secs_f32() >= self.settings.hover_delay {
                     self.open = true;
                     self.opened = Opened::Hover;
+                    self.kept = false;
                     self.left_since = None;
                     self.hover_since = None;
                 }
@@ -1476,16 +1516,21 @@ impl Engine {
         let away = now.saturating_duration_since(since) >= LEAVE_GRACE;
         let pinned = self.pin_until.map(|t| now < t).unwrap_or(false);
         let waiting = self.store.sessions.iter().any(|s| s.pending.is_some());
+        let kept = self.kept && self.setup_running();
         let close = away
             && !pinned
             && !typing
             && match self.opened {
+                // Kept for setup: open while setup is not aside (PN14.11).
+                _ if kept && !self.aside() => false,
                 Opened::Attention => !waiting || self.attention_dismissed,
-                Opened::Done => true,
-                Opened::Hover | Opened::Manual => self.settings.collapse_on_leave,
+                // Kept and aside, not opened for attention: it counts as opened by hand.
+                Opened::Done if !kept => true,
+                Opened::Done | Opened::Hover | Opened::Manual => self.settings.collapse_on_leave,
             };
         if close {
             self.open = false;
+            self.kept = false;
             self.pin_until = None;
         }
     }
@@ -2138,7 +2183,9 @@ mod tests {
     #[test]
     fn starting_the_app_opens_the_panel_once_and_it_closes_by_itself() {
         let now = Instant::now();
-        for (onboarded, hold) in [(true, GREET), (false, GREET_OFFER)] {
+        // Someone already set up; while setup runs the panel is kept instead (PN14.11).
+        {
+            let (onboarded, hold) = (true, GREET);
             let mut e = before_setup(onboarded, now);
             e.greet(now);
             assert!(e.snapshot(now).open, "open at the start");
@@ -3163,13 +3210,17 @@ mod setup_tests {
         assert!(snap.sounds[0].path.ends_with("done.wav") && snap.sounds[0].volume == 0.25);
 
         go_to(&mut e, "behaviour", now);
-        let mut s = e.update(Input::default(), now).settings;
-        let (a, d) = (s.expand_for_attention, s.expand_when_done);
-        s.expand_for_attention = !a;
-        s.expand_when_done = !d;
-        let setup = act(&mut e, Act::SetSettings { settings: Box::new(s) }, now).setup.unwrap();
-        assert_eq!((setup.expand_for_attention, setup.expand_when_done), (Some(!a), Some(!d)));
-        assert!(saved(&home).expand_for_attention == !a && saved(&home).expand_when_done == !d);
+        // Each switch alone, so that the two cannot be swapped unnoticed.
+        let (a, d) = (e.settings.expand_for_attention, e.settings.expand_when_done);
+        change(&mut e, now, |s| s.expand_for_attention = !a);
+        let setup = e.update(Input::default(), now).setup.unwrap();
+        assert_eq!((setup.expand_for_attention, setup.expand_when_done), (Some(!a), Some(d)));
+        assert!(saved(&home).expand_for_attention == !a && saved(&home).expand_when_done == d);
+        change(&mut e, now, |s| s.expand_for_attention = a);
+        change(&mut e, now, |s| s.expand_when_done = !d);
+        let setup = e.update(Input::default(), now).setup.unwrap();
+        assert_eq!((setup.expand_for_attention, setup.expand_when_done), (Some(a), Some(!d)));
+        assert!(saved(&home).expand_for_attention == a && saved(&home).expand_when_done == !d);
     }
 
     // ------------------------------------------------------------------
@@ -3536,5 +3587,223 @@ mod setup_tests {
         assert_eq!(state(&e), before);
         act(&mut e, Act::SetupNext, now);
         assert_eq!(state(&e), before);
+    }
+
+    #[test]
+    fn a_real_request_as_working_runs_out_never_lets_the_tour_ask() {
+        let mut now = Instant::now();
+        let (_, mut e) = at_tour("tour-aside-edge", now);
+        wait(&mut e, &mut now, 3, true);
+        now += Duration::from_millis(900);
+        assert_eq!(part(&look(&mut e, now, true)).0, Some("working"));
+        real_ask(&mut e, "r", 4, now);
+        now += Duration::from_millis(200);
+        let snap = look(&mut e, now, true);
+        assert!(snap.setup.as_ref().unwrap().aside);
+        assert_eq!(part(&snap).0, Some("working"));
+        assert!(e.store.find(&tour_id().to_ref()).unwrap().pending.is_none(), "no request on its card");
+        assert_eq!(heard(&e, &snap.sounds, "needs_you"), 0);
+    }
+
+    #[test]
+    fn setup_asked_for_again_is_something_to_open_for_and_keeps_the_pill() {
+        let now = Instant::now();
+        let home = home_with("again-content", &[]);
+        with_onboarded(&home);
+        let mut e = live(&home, true, now);
+        e.settings.hide_when_idle = true;
+        act(&mut e, Act::SetupAgain, now);
+        act(&mut e, Act::Toggle, now);
+        assert!(e.settings.onboarded && e.store.sessions.is_empty() && !e.open);
+        let snap = e.snapshot(now + IDLE_HIDE + Duration::from_secs(5));
+        assert!(snap.has_content && !snap.hidden);
+    }
+
+    // ------------------------------------------------------------------
+    // Staying open (PN14.11)
+    // ------------------------------------------------------------------
+
+    /// A request from a real session, arriving as from an agent: it may open the panel.
+    fn real_ask_arrives(e: &mut Engine, session: &str, conn: u64, now: Instant) -> ReqId {
+        let payload = json!({"session_id": session, "tool_name": "Bash", "tool_input": {"command": "ls"}});
+        let env = Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx: Default::default(), wait: true };
+        let settings = e.settings.clone();
+        let effects = e.store.apply(&env, conn, &settings, now);
+        e.handle_effects(effects, now);
+        ReqId { key: format!("claude:{session}"), sample: false, conn }
+    }
+
+    /// The pointer rests on the closed pill until the panel opens by hover.
+    fn hover_open(e: &mut Engine, now: &mut Instant) {
+        look(e, *now, true);
+        *now += Duration::from_millis(200);
+        assert!(look(e, *now, true).open, "opened by hover");
+    }
+
+    #[test]
+    fn a_panel_opened_for_setup_at_launch_stays_open_until_closed_by_hand() {
+        let mut now = Instant::now();
+        let home = home_with("kept-launch", &[]);
+        let mut e = live(&home, true, now);
+        let (snap, _) = wait(&mut e, &mut now, 60, false);
+        assert!(snap.open, "no hold runs out on it");
+        act(&mut e, Act::SetupNext, now);
+        let snap = act(&mut e, Act::Toggle, now);
+        assert!(!snap.open, "a click on the pill closes it");
+        assert_eq!(step(&snap), Some("connect"), "the step is kept");
+        assert_eq!(snap.pill.unwrap().status, "Set up");
+        let snap = act(&mut e, Act::Toggle, now);
+        assert!(snap.open && step(&snap) == Some("connect"));
+        let (snap, _) = wait(&mut e, &mut now, 60, false);
+        assert!(snap.open, "opened by a click, it is kept again");
+        assert!(!act(&mut e, Act::Escape, now).open, "Escape closes it");
+        act(&mut e, Act::Hotkey { id: "toggle".into() }, now);
+        let (snap, _) = wait(&mut e, &mut now, 60, false);
+        assert!(snap.open, "opened by the shortcut, it is kept");
+        assert!(!act(&mut e, Act::Hotkey { id: "toggle".into() }, now).open, "the shortcut closes it");
+    }
+
+    #[test]
+    fn setup_asked_for_again_opens_a_kept_panel() {
+        let mut now = Instant::now();
+        let home = home_with("kept-again", &[]);
+        with_onboarded(&home);
+        let mut e = live(&home, true, now);
+        let (snap, _) = wait(&mut e, &mut now, 10, false);
+        assert!(!snap.open, "set up already: held 4 seconds and closed as before");
+        act(&mut e, Act::SetupAgain, now);
+        let (snap, _) = wait(&mut e, &mut now, 60, false);
+        assert!(snap.open && step(&snap) == Some("welcome"));
+    }
+
+    #[test]
+    fn a_panel_opened_by_hover_closes_as_usual_until_the_person_moves_a_step() {
+        for press in [Act::SetupNext, Act::SetupBack] {
+            let mut now = Instant::now();
+            let home = home_with("kept-hover", &[]);
+            let mut e = live(&home, true, now);
+            act(&mut e, Act::Toggle, now);
+            hover_open(&mut e, &mut now);
+            now += Duration::from_secs(1);
+            assert!(look(&mut e, now, false).open);
+            now += Duration::from_millis(360);
+            let snap = look(&mut e, now, false);
+            assert!(!snap.open, "closed 350 ms after the pointer left");
+            assert_eq!(step(&snap), Some("welcome"));
+            now += Duration::from_secs(1);
+            hover_open(&mut e, &mut now);
+            e.update(Input { pointer_in: true, actions: vec![press.clone()], ..Default::default() }, now);
+            let (snap, _) = wait(&mut e, &mut now, 60, false);
+            assert!(snap.open, "kept once a step was moved: {press:?}");
+        }
+    }
+
+    #[test]
+    fn a_panel_opened_for_a_finished_task_while_setup_runs_closes_after_its_hold() {
+        let mut now = Instant::now();
+        let home = home_with("kept-done", &[]);
+        let mut e = live(&home, true, now);
+        act(&mut e, Act::Toggle, now);
+        real_session(&mut e.store, "s", now);
+        e.reveal(Opened::Done, "claude:s", now);
+        let (snap, _) = wait(&mut e, &mut now, 5, false);
+        assert!(snap.open && step(&snap) == Some("welcome"), "it shows the step");
+        let (snap, _) = wait(&mut e, &mut now, 2, false);
+        assert!(!snap.open, "closed once the hold was over");
+    }
+
+    #[test]
+    fn a_kept_panel_stays_open_while_a_real_request_waits_and_after_it_is_answered() {
+        let mut now = Instant::now();
+        let home = home_with("kept-attention", &[]);
+        let mut e = live(&home, true, now);
+        wait(&mut e, &mut now, 10, false);
+        let req = real_ask_arrives(&mut e, "r", 4, now);
+        let (snap, _) = wait(&mut e, &mut now, 60, false);
+        assert!(snap.open && snap.setup.as_ref().unwrap().aside);
+        act(&mut e, Act::Deny { req, note: String::new() }, now);
+        let (snap, _) = wait(&mut e, &mut now, 60, false);
+        assert!(snap.open && !snap.setup.as_ref().unwrap().aside, "aside ended with it, so it stays open");
+    }
+
+    #[test]
+    fn a_kept_panel_while_aside_and_not_opened_for_attention_follows_the_rules_for_a_click() {
+        for collapse in [true, false] {
+            let mut now = Instant::now();
+            let home = home_with(&format!("kept-aside-{collapse}"), &[]);
+            let mut e = live(&home, true, now);
+            change(&mut e, now, |s| {
+                s.expand_for_attention = false;
+                s.collapse_on_leave = collapse;
+            });
+            // The pointer is in the panel until the request comes, then leaves.
+            wait(&mut e, &mut now, 10, true);
+            real_ask_arrives(&mut e, "r", 4, now);
+            assert!(look(&mut e, now, false).open);
+            now += Duration::from_millis(400);
+            assert_eq!(look(&mut e, now, false).open, !collapse, "collapse_on_leave {collapse}");
+        }
+    }
+
+    #[test]
+    fn going_to_a_real_session_or_another_sample_closes_a_kept_panel() {
+        let now = Instant::now();
+        let home = home_with("kept-jump-real", &[]);
+        let mut e = live(&home, true, now);
+        real_session(&mut e.store, "s", now);
+        assert!(!act(&mut e, Act::Jump { ses: SesId { key: "claude:s".into(), sample: false } }, now).open);
+        let mut e = live(&home, true, now);
+        act(&mut e, Act::ShowSamples, now);
+        let sample = SesId::of(e.store.sessions.iter().find(|s| s.sample).unwrap());
+        assert!(!act(&mut e, Act::Jump { ses: sample }, now).open);
+    }
+
+    #[test]
+    fn going_to_the_tours_session_marks_it_seen_and_leaves_the_panel_open() {
+        let ways: [&str; 3] = ["row", "shortcut", "terminal"];
+        for way in ways {
+            for kept in [true, false] {
+                let mut now = Instant::now();
+                let (_, mut e) = at_tour(&format!("tour-go-{way}-{kept}"), now);
+                if !kept {
+                    act(&mut e, Act::Toggle, now);
+                    hover_open(&mut e, &mut now);
+                }
+                let (snap, _) = wait(&mut e, &mut now, 4, true);
+                let pending = tour_card(&snap).unwrap().pending.clone().unwrap();
+                let seen = || vec![Seen { req: pending.req.clone(), x: 0.0, y: 0.0, readable: true }];
+                let go = match way {
+                    "terminal" => Act::PassThrough { req: pending.req.clone() },
+                    _ => {
+                        // Finished first, so that there is something to mark seen.
+                        act(&mut e, Act::Deny { req: pending.req.clone(), note: String::new() }, now);
+                        assert!(e.store.find(&tour_id().to_ref()).unwrap().unread);
+                        if way == "row" { Act::Jump { ses: tour_id() } } else { Act::Hotkey { id: "jump".into() } }
+                    }
+                };
+                e.update(Input { pointer_in: true, on_screen: seen(), ..Default::default() }, now);
+                now += Duration::from_secs(1);
+                let snap = e.update(Input { pointer_in: true, on_screen: seen(), actions: vec![go], ..Default::default() }, now);
+                assert!(snap.open, "{way} kept {kept}");
+                assert_eq!(part(&snap).0, Some("done"), "{way} kept {kept}");
+                assert!(!e.store.find(&tour_id().to_ref()).unwrap().unread, "seen: {way} kept {kept}");
+            }
+        }
+    }
+
+    #[test]
+    fn finishing_or_skipping_setup_closes_the_panel_at_once() {
+        for (i, finish) in [Act::SetupSkip, Act::SetupNext].into_iter().enumerate() {
+            for kept in [true, false] {
+                let mut now = Instant::now();
+                let (_, mut e) = at_tour(&format!("kept-finish-{i}-{kept}"), now);
+                if !kept {
+                    act(&mut e, Act::Toggle, now);
+                    hover_open(&mut e, &mut now);
+                }
+                let snap = e.update(Input { pointer_in: true, actions: vec![finish.clone()], ..Default::default() }, now);
+                assert!(snap.setup.is_none() && !snap.open, "{finish:?} kept {kept}");
+            }
+        }
     }
 }
