@@ -6,6 +6,23 @@
 pub const LATEST: &str = "https://api.github.com/repos/bryan-inagaki/code-alert/releases/latest";
 /// Where a person is sent to get the new version.
 pub const PAGE: &str = "https://github.com/bryan-inagaki/code-alert/releases/latest";
+/// The feed the updater reads when the person clicks Install, and no other (Settings ST8.10).
+pub const FEED: &str = "https://github.com/bryan-inagaki/code-alert/releases/latest/download/appcast.xml";
+/// Where every archive the updater may fetch lives (Settings ST8.11).
+pub const ARCHIVES: &str = "https://github.com/bryan-inagaki/code-alert/releases/download/";
+/// The longest archive address the updater may fetch.
+const ARCHIVE_MAX: usize = 300;
+
+/// Whether the updater may fetch the archive at `url`: under this project's releases, at most 300
+/// characters, with nothing in it that could lead elsewhere (no `@`, `..`, `%`, `\`, space or
+/// control character) (Settings ST8.11).
+pub fn archive_ok(url: &str) -> bool {
+    url.chars().count() <= ARCHIVE_MAX
+        && url.len() > ARCHIVES.len()
+        && url.starts_with(ARCHIVES)
+        && !url.contains("..")
+        && !url.chars().any(|c| matches!(c, '@' | '%' | '\\') || c.is_whitespace() || c.is_control())
+}
 
 /// The numbers of a version such as "0.1.2" or "v0.1.2": two to four of them, nothing else.
 fn numbers(text: &str) -> Option<Vec<u32>> {
@@ -90,5 +107,35 @@ mod tests {
     fn the_places_are_fixed_and_on_github() {
         assert!(LATEST.starts_with("https://api.github.com/repos/bryan-inagaki/code-alert/"));
         assert!(PAGE.starts_with("https://github.com/bryan-inagaki/code-alert/"));
+        assert_eq!(FEED, "https://github.com/bryan-inagaki/code-alert/releases/latest/download/appcast.xml");
+        assert_eq!(ARCHIVES, "https://github.com/bryan-inagaki/code-alert/releases/download/");
+    }
+
+    #[test]
+    fn an_archive_is_fetched_only_from_this_projects_releases() {
+        assert!(archive_ok("https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/Code-Alert-99.0.0.zip"));
+        let long = format!("{ARCHIVES}{}", "a".repeat(300 - ARCHIVES.len()));
+        assert_eq!(long.len(), 300);
+        assert!(archive_ok(&long), "300 characters is allowed");
+        for bad in [
+            "",
+            ARCHIVES,
+            "http://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/Code-Alert-99.0.0.zip",
+            "https://example.com/bryan-inagaki/code-alert/releases/download/v99.0.0/Code-Alert-99.0.0.zip",
+            "https://github.com.evil.example/bryan-inagaki/code-alert/releases/download/v99.0.0/x.zip",
+            "https://github.com/someone-else/code-alert/releases/download/v99.0.0/Code-Alert-99.0.0.zip",
+            "https://github.com/bryan-inagaki/other-repo/releases/download/v99.0.0/Code-Alert-99.0.0.zip",
+            "https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/x@evil.example/a.zip",
+            "https://github.com/bryan-inagaki/code-alert/releases/download/../../../evil/a.zip",
+            "https://github.com/bryan-inagaki/code-alert/releases/download/%2e%2e/a.zip",
+            "https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0\\a.zip",
+            "https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/a b.zip",
+            "https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/a\nb.zip",
+            "https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/a\u{7f}b.zip",
+            " https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/a.zip",
+        ] {
+            assert!(!archive_ok(bad), "{bad:?}");
+        }
+        assert!(!archive_ok(&format!("{long}a")), "301 characters is too long");
     }
 }

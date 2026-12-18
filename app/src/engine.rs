@@ -43,6 +43,11 @@ const UPDATE_EVERY: Duration = Duration::from_secs(24 * 3600);
 const UPDATE_RETRY: Duration = Duration::from_secs(3600);
 /// How long a look for a newer version counts as out while it has no answer (Settings ST8.2, ST8.7).
 const LOOK_WAIT: Duration = Duration::from_secs(30);
+/// How long an install may go without a report, and how long this copy may still run after the
+/// word to relaunch, before the install has failed (Settings ST8.12, ST8.13).
+const INSTALL_WAIT: Duration = Duration::from_secs(60);
+/// How long no request must have waited on any card before the word to relaunch (Settings ST8.12).
+const RELAUNCH_CALM: Duration = Duration::from_secs(5);
 /// Repairs allowed per agent inside `REPAIR_WINDOW` before giving up.
 const REPAIR_LIMIT: usize = 3;
 const REPAIR_WINDOW: Duration = Duration::from_secs(600);
@@ -128,6 +133,31 @@ enum LookState {
     Failed,
     Newer,
     Current,
+}
+
+/// Where an install from the app stands (Settings ST8.10 to ST8.13).
+#[derive(Clone, Debug, PartialEq)]
+enum Install {
+    Idle,
+    /// From the click on Install: the version clicked, when the latest report of this install came
+    /// (the click until one did), whether the archive the feed offered was let through, and how far
+    /// the download is.
+    Downloading { version: String, heard: Instant, allowed: bool, part: Option<u8> },
+    /// Fetched, checked and unpacked; `relaunched` is when the word to relaunch was given.
+    Ready { relaunched: Option<Instant> },
+    /// For the rest of this run.
+    Failed,
+}
+
+impl Install {
+    fn name(&self) -> &'static str {
+        match self {
+            Install::Idle => "idle",
+            Install::Downloading { .. } => "downloading",
+            Install::Ready { .. } => "ready",
+            Install::Failed => "failed",
+        }
+    }
 }
 
 impl LookState {
@@ -247,6 +277,37 @@ pub enum Act {
     },
     /// "Check Now" in the About tab (Settings ST8.7).
     CheckUpdateNow,
+    /// Swift's word on whether this copy can install a newer version itself (Settings ST8.9).
+    Updater {
+        #[serde(default)]
+        able: bool,
+    },
+    /// "Install" on the update notice or in About, for the version it showed (Settings ST8.10).
+    UpdateInstall {
+        #[serde(default)]
+        version: String,
+    },
+    /// "Cancel" while a version is being installed (Settings ST8.13).
+    UpdateCancel,
+    /// What the feed offers, for the install `id` (Settings ST8.11).
+    UpdateFound {
+        #[serde(default)]
+        id: u64,
+        #[serde(default)]
+        version: String,
+        #[serde(default)]
+        url: String,
+    },
+    /// How the install `id` is going: "downloading" (with `part`, 0 to 100, when the size is
+    /// known), "ready" or "failed" (Settings ST8.12).
+    UpdateProgress {
+        #[serde(default)]
+        id: u64,
+        #[serde(default)]
+        state: String,
+        #[serde(default)]
+        part: Option<f64>,
+    },
 }
 
 #[derive(Deserialize, Default, Debug)]
@@ -446,6 +507,19 @@ pub struct UpdateNote {
     pub url: String,
     /// Show the update notice at the bottom of the open panel (Settings ST8.5, Shell MA18).
     pub card: bool,
+    /// This copy can install it itself: offer "Install" rather than the page (Settings ST8.9).
+    pub install: bool,
+    /// "idle", "downloading", "ready" or "failed" (Settings ST8.12).
+    pub state: &'static str,
+    /// How far the download is, 0 to 100, while downloading and the size is known.
+    pub part: Option<u8>,
+}
+
+/// The word to fetch the feed at `url` for the install `id` (Settings ST8.10).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct FetchUpdate {
+    pub url: String,
+    pub id: u64,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -585,6 +659,14 @@ pub struct Snapshot {
     pub update: Option<UpdateNote>,
     /// The state of the latest look, from the first "Check Now" on: "checking", "failed", "newer" or "current".
     pub update_check: Option<&'static str>,
+    /// Have the updater read this feed now, once (Settings ST8.10).
+    pub fetch_update: Option<FetchUpdate>,
+    /// Let the updater fetch the archive the feed offered (Settings ST8.11).
+    pub download_update: bool,
+    /// Stop the updater; install nothing (Settings ST8.13).
+    pub cancel_update: bool,
+    /// Install the fetched version and start it in place of this copy (Settings ST8.12).
+    pub relaunch_update: bool,
     pub settings: Settings,
     pub agents: AgentsView,
 }
@@ -665,6 +747,19 @@ pub struct Engine {
     update_by_hand: bool,
     /// The state of the latest look, from the first "Check Now" on.
     update_check: Option<LookState>,
+    /// Swift reported that this copy can install a newer version itself (Settings ST8.9).
+    updater_able: bool,
+    /// Where an install from the app stands.
+    install: Install,
+    /// The number of the latest install started in this run; 0 before the first.
+    install_id: u64,
+    /// Since when no request has waited on any card; none while one waits (Settings ST8.12).
+    calm_since: Option<Instant>,
+    /// Words for the updater that go out with the next snapshot, once each.
+    word_fetch: Option<FetchUpdate>,
+    word_download: bool,
+    word_cancel: bool,
+    word_relaunch: bool,
     /// A person started this copy (`greet`), so setup may run in it (PN14.1).
     greeted: bool,
     /// The setup step, as a place in `SETUP_STEPS`, while setup runs. Kept in memory only.
@@ -716,13 +811,26 @@ impl Engine {
                 }
                 "empty" => Store::default(),
                 // The sessions of "calm", with a made-up newer version known (Settings ST8.8).
-                "update" => demo_store_calm(now),
+                "update" | "update-installing" | "update-failed" => demo_store_calm(now),
                 _ => demo_store(now),
             };
             // A demo reads and writes nothing, so any folder will do for its home.
             let mut engine = Self::with(false, paths::real_home().unwrap_or_default(), Settings::default(), store, None, now);
-            if config.demo == "update" {
-                engine.update = Some(update::made_up_newer(env!("CARGO_PKG_VERSION")));
+            // On offer, being installed, or failed to install. Nothing is asked of the updater.
+            let install = match config.demo.as_str() {
+                "update" => Some(Install::Idle),
+                "update-installing" => Some(Install::Downloading { version: String::new(), heard: now, allowed: true, part: Some(40) }),
+                "update-failed" => Some(Install::Failed),
+                _ => None,
+            };
+            if let Some(install) = install {
+                let version = update::made_up_newer(env!("CARGO_PKG_VERSION"));
+                engine.install = match install {
+                    Install::Downloading { heard, allowed, part, .. } => Install::Downloading { version: version.clone(), heard, allowed, part },
+                    other => other,
+                };
+                engine.update = Some(version);
+                engine.updater_able = true;
             }
             if let Some(step) = config.demo.strip_prefix("setup-").and_then(|n| SETUP_STEPS.iter().position(|s| *s == n)) {
                 engine.show_setup_picture(step, now);
@@ -800,6 +908,14 @@ impl Engine {
             update_out: None,
             update_by_hand: false,
             update_check: None,
+            updater_able: false,
+            install: Install::Idle,
+            install_id: 0,
+            calm_since: Some(now),
+            word_fetch: None,
+            word_download: false,
+            word_cancel: false,
+            word_relaunch: false,
             greeted: false,
             setup: None,
             tour: None,
@@ -1490,6 +1606,10 @@ impl Engine {
             Act::ClearSamples => self.store.clear_samples(),
             Act::LatestRelease { tag } => {
                 self.update_out = None;
+                // While a version is being installed the news is held as it was at the click (ST8.10).
+                if self.installing() {
+                    return;
+                }
                 // No answer leaves what is known as it is, and is asked for again sooner.
                 if !tag.is_empty() {
                     self.update = update::newer(&tag, env!("CARGO_PKG_VERSION"));
@@ -1505,14 +1625,14 @@ impl Engine {
                 }
             }
             Act::UpdateLater { version } => {
-                if self.update.as_deref() == Some(version.as_str()) {
+                if !self.installing() && self.update.as_deref() == Some(version.as_str()) {
                     self.settings.update_skipped = version;
                     self.save_settings();
                 }
             }
             Act::CheckUpdateNow => {
                 // Only a copy a person started looks; a press while checking does nothing.
-                if !(self.live && self.looks_for_updates) || matches!(self.update_check, Some(LookState::Checking(_))) {
+                if !(self.live && self.looks_for_updates) || matches!(self.update_check, Some(LookState::Checking(_))) || self.installing() {
                     return;
                 }
                 self.update_check = Some(LookState::Checking(now));
@@ -1521,6 +1641,120 @@ impl Engine {
                     self.update_by_hand = true;
                 }
             }
+            Act::Updater { able } => {
+                // Only a copy that may look can install (ST8.9).
+                if self.live && self.looks_for_updates {
+                    self.updater_able = able;
+                }
+            }
+            Act::UpdateInstall { version } => {
+                if !(self.may_install() && self.install == Install::Idle && self.update.as_deref() == Some(version.as_str())) {
+                    return;
+                }
+                self.install_id += 1;
+                self.install = Install::Downloading { version, heard: now, allowed: false, part: None };
+                self.word_fetch = Some(FetchUpdate { url: update::FEED.to_string(), id: self.install_id });
+            }
+            Act::UpdateCancel => {
+                if self.live && self.installing() {
+                    self.install = Install::Idle;
+                    self.stop_updater();
+                }
+            }
+            Act::UpdateFound { id, version, url } => {
+                if !self.live || id != self.install_id {
+                    return;
+                }
+                // What the feed offers is weighed once per install.
+                let Install::Downloading { version: clicked, heard, allowed: allowed @ false, .. } = &mut self.install else { return };
+                if version == *clicked && update::archive_ok(&url) {
+                    *heard = now;
+                    *allowed = true;
+                    self.word_download = true;
+                } else {
+                    self.fail_install();
+                }
+            }
+            Act::UpdateProgress { id, state, part } => {
+                if !self.live || id != self.install_id {
+                    return;
+                }
+                match (state.as_str(), &mut self.install) {
+                    ("downloading", Install::Downloading { heard, part: shown, .. }) => {
+                        *heard = now;
+                        *shown = part.filter(|p| (0.0..=100.0).contains(p)).map(|p| p.round() as u8);
+                    }
+                    // Ready only after the archive was let through.
+                    ("ready", Install::Downloading { allowed: true, .. }) => self.install = Install::Ready { relaunched: None },
+                    ("failed", Install::Downloading { .. } | Install::Ready { .. }) => self.fail_install(),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A version is being fetched or is ready to replace this copy.
+    fn installing(&self) -> bool {
+        matches!(self.install, Install::Downloading { .. } | Install::Ready { .. })
+    }
+
+    /// This copy may install a newer version itself (ST8.9): a person started it, Swift said it
+    /// can, and no install has failed in this run.
+    fn may_install(&self) -> bool {
+        self.live && self.looks_for_updates && self.updater_able && self.install != Install::Failed
+    }
+
+    /// Takes back every word to the updater not yet given, and tells it to stop.
+    fn stop_updater(&mut self) {
+        self.word_fetch = None;
+        self.word_download = false;
+        self.word_relaunch = false;
+        self.word_cancel = true;
+    }
+
+    /// The install has failed, for the rest of this run (ST8.13).
+    fn fail_install(&mut self) {
+        self.install = Install::Failed;
+        self.stop_updater();
+    }
+
+    /// Notes whether a request, real or sample, waits on a card. The tour's is setup's, and setup
+    /// does not hold a relaunch (ST8.12).
+    fn watch_calm(&mut self, now: Instant) {
+        let waiting = self.store.sessions.iter().any(|s| s.pending.is_some() && !(s.sample && s.key == TOUR_KEY));
+        if waiting {
+            self.calm_since = None;
+        } else if self.calm_since.is_none() {
+            self.calm_since = Some(now);
+        }
+    }
+
+    /// The install's clocks: the word to relaunch once all is calm, and the waits that fail it.
+    fn tick_install(&mut self, now: Instant) {
+        if !self.live {
+            return;
+        }
+        match self.install {
+            Install::Downloading { heard, .. } if now.saturating_duration_since(heard) >= INSTALL_WAIT => self.fail_install(),
+            Install::Ready { relaunched: Some(at) } if now.saturating_duration_since(at) >= INSTALL_WAIT => self.fail_install(),
+            Install::Ready { relaunched: None } if self.calm_since.is_some_and(|c| now.saturating_duration_since(c) >= RELAUNCH_CALM) => {
+                self.install = Install::Ready { relaunched: Some(now) };
+                self.word_relaunch = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// When the install's clocks next need a look.
+    fn install_wake(&self) -> Option<Instant> {
+        if !self.live {
+            return None;
+        }
+        match self.install {
+            Install::Downloading { heard, .. } => Some(heard + INSTALL_WAIT),
+            Install::Ready { relaunched: Some(at) } => Some(at + INSTALL_WAIT),
+            Install::Ready { relaunched: None } => self.calm_since.map(|c| c + RELAUNCH_CALM),
+            Install::Idle | Install::Failed => None,
         }
     }
 
@@ -1600,7 +1834,7 @@ impl Engine {
 
     /// When the day's look is next due: never while another look is out.
     fn daily_look_at(&self, now: Instant) -> Option<Instant> {
-        if !self.may_look_for_updates() {
+        if !self.may_look_for_updates() || self.installing() {
             return None;
         }
         let due = self.update_next.unwrap_or(now);
@@ -1615,7 +1849,8 @@ impl Engine {
     fn update_check_due(&mut self, now: Instant) -> Option<String> {
         let daily = self.daily_look_at(now).is_some_and(|t| now >= t);
         let by_hand = std::mem::take(&mut self.update_by_hand);
-        if !(daily || by_hand) || self.look_out(now) {
+        // No look while a version is being installed (ST8.10).
+        if !(daily || by_hand) || self.look_out(now) || self.installing() {
             return None;
         }
         if daily {
@@ -1639,11 +1874,23 @@ impl Engine {
     /// when nothing stands in its way (Settings ST8.5).
     fn update_note(&self) -> Option<UpdateNote> {
         let version = self.update.clone()?;
-        let card = self.settings.check_for_updates
-            && update::past(&version, &self.settings.update_skipped)
+        // While a version is being installed the notice stays, whatever the switch and "Later" say (ST8.14).
+        let card = (self.installing() || (self.settings.check_for_updates && update::past(&version, &self.settings.update_skipped)))
             && !self.setup_running()
             && !self.store.sessions.iter().any(|s| s.pending.is_some());
-        Some(UpdateNote { version, current: env!("CARGO_PKG_VERSION").to_string(), url: update::PAGE.to_string(), card })
+        let part = match self.install {
+            Install::Downloading { part, .. } => part,
+            _ => None,
+        };
+        Some(UpdateNote {
+            version,
+            current: env!("CARGO_PKG_VERSION").to_string(),
+            url: update::PAGE.to_string(),
+            card,
+            install: self.updater_able && self.install != Install::Failed,
+            state: self.install.name(),
+            part,
+        })
     }
 
     fn has_content(&self) -> bool {
@@ -1721,6 +1968,7 @@ impl Engine {
         self.still = input.still;
         let was_open = self.open;
         self.pump(now);
+        self.watch_calm(now);
         self.watch_aside(now);
         // The tour's time up to now counted as things stood before this call.
         self.tick_tour(now);
@@ -1792,6 +2040,9 @@ impl Engine {
         }
         if let Some(LookState::Checking(since)) = self.update_check {
             at(remaining(since + LOOK_WAIT, now));
+        }
+        if let Some(t) = self.install_wake() {
+            at(remaining(t, now));
         }
         if self.settings.hide_when_idle && !self.open {
             if let Some(q) = self.quiet_since.filter(|q| now.saturating_duration_since(*q) < IDLE_HIDE) {
@@ -2205,6 +2456,8 @@ impl Engine {
 
     fn snapshot(&mut self, now: Instant) -> Snapshot {
         self.assign_tints();
+        self.watch_calm(now);
+        self.tick_install(now);
         let check_update = self.update_check_due(now);
         let update_check = self.look_state(now);
         let update_note = self.update_note();
@@ -2258,6 +2511,10 @@ impl Engine {
             check_update,
             update: update_note,
             update_check,
+            fetch_update: self.word_fetch.take(),
+            download_update: std::mem::take(&mut self.word_download),
+            cancel_update: std::mem::take(&mut self.word_cancel),
+            relaunch_update: std::mem::take(&mut self.word_relaunch),
             settings: self.settings.clone(),
             agents: self.agents_view(),
         }
@@ -2451,7 +2708,7 @@ mod tests {
         assert_eq!(e.snapshot(now).update, None);
         e.act(Act::LatestRelease { tag: "v99.0.0".into() }, now);
         let current = env!("CARGO_PKG_VERSION").to_string();
-        assert_eq!(e.snapshot(now).update, Some(UpdateNote { version: "99.0.0".into(), current, url: update::PAGE.into(), card: true }));
+        assert_eq!(e.snapshot(now).update, Some(UpdateNote { version: "99.0.0".into(), current, url: update::PAGE.into(), card: true, install: false, state: "idle", part: None }));
         // No answer later on does not take the news away.
         e.act(Act::LatestRelease { tag: String::new() }, now);
         assert!(e.snapshot(now).update.is_some());
@@ -4276,7 +4533,7 @@ mod update_tests {
         assert!(!e.open, "closed before the news comes");
         let later = now + Duration::from_secs(10);
         let snap = act(&mut e, Act::LatestRelease { tag: "v99.0.0".into() }, later);
-        assert_eq!(snap.update, Some(UpdateNote { version: "99.0.0".into(), current: CURRENT.into(), url: update::PAGE.into(), card: true }));
+        assert_eq!(snap.update, Some(UpdateNote { version: "99.0.0".into(), current: CURRENT.into(), url: update::PAGE.into(), card: true, install: false, state: "idle", part: None }));
         assert!(snap.sounds.is_empty(), "no sound for news");
         assert!(!snap.has_content, "the notice alone is nothing to open for");
         assert!(!snap.open, "the panel does not open for it");
@@ -4531,5 +4788,420 @@ mod update_tests {
         assert_eq!(snap.check_update, None);
         assert_eq!(act(&mut e, Act::CheckUpdateNow, now).check_update, None);
         assert!(!e.live, "a demo reads and writes nothing");
+    }
+
+    // ------------------------------------------------------------------
+    // Installing from the app (ST8.9 to ST8.14)
+    // ------------------------------------------------------------------
+
+    const ARCHIVE: &str = "https://github.com/bryan-inagaki/code-alert/releases/download/v99.0.0/Code-Alert-99.0.0.zip";
+
+    fn note(snap: &Snapshot) -> &UpdateNote {
+        snap.update.as_ref().expect("news")
+    }
+
+    fn state(snap: &Snapshot) -> &'static str {
+        note(snap).state
+    }
+
+    /// A person's live engine that knows of 99.0.0 and was told by Swift that it can install.
+    fn able(now: Instant) -> Engine {
+        let mut e = told("99.0.0", "", now);
+        assert!(act(&mut e, Act::Updater { able: true }, now).update.unwrap().install);
+        e
+    }
+
+    fn install(e: &mut Engine, now: Instant) -> Snapshot {
+        act(e, Act::UpdateInstall { version: "99.0.0".into() }, now)
+    }
+
+    fn found(e: &mut Engine, version: &str, url: &str, now: Instant) -> Snapshot {
+        let id = e.install_id;
+        act(e, Act::UpdateFound { id, version: version.into(), url: url.into() }, now)
+    }
+
+    fn progress(e: &mut Engine, state: &str, part: Option<f64>, now: Instant) -> Snapshot {
+        let id = e.install_id;
+        act(e, Act::UpdateProgress { id, state: state.into(), part }, now)
+    }
+
+    /// An engine with 99.0.0 fetched, checked and ready to replace this copy at `now`.
+    fn ready(now: Instant) -> Engine {
+        let mut e = able(now);
+        install(&mut e, now);
+        assert!(found(&mut e, "99.0.0", ARCHIVE, now).download_update);
+        progress(&mut e, "ready", None, now);
+        assert_eq!(e.install, Install::Ready { relaunched: None });
+        e
+    }
+
+    #[test]
+    fn install_is_offered_only_where_a_person_started_the_copy_and_swift_said_it_can() {
+        let now = Instant::now();
+        let mut e = told("99.0.0", "", now);
+        assert!(!note(&e.update(Input::default(), now)).install, "before any updater report");
+        assert!(!note(&act(&mut e, Act::Updater { able: false }, now)).install);
+        assert!(note(&act(&mut e, Act::Updater { able: true }, now)).install);
+        // A live copy nobody started: whatever is reported.
+        let mut recording = live(&home("install-recording"), false, now);
+        recording.update = Some("99.0.0".into());
+        assert!(!note(&act(&mut recording, Act::Updater { able: true }, now)).install);
+        assert_eq!(install(&mut recording, now).fetch_update, None);
+        // A demo: whatever is reported.
+        let config = Config { mode: "demo".into(), demo: "calm".into(), greet: false };
+        let mut demo = Engine::start(&config, Arc::new(|| {})).unwrap();
+        demo.update = Some("99.0.0".into());
+        assert!(!note(&act(&mut demo, Act::Updater { able: true }, now)).install);
+    }
+
+    #[test]
+    fn the_click_asks_for_the_fixed_feed_once_with_a_new_id_each_time() {
+        let now = Instant::now();
+        let mut e = able(now);
+        let snap = install(&mut e, now);
+        assert_eq!(state(&snap), "downloading");
+        assert_eq!(snap.fetch_update, Some(FetchUpdate { url: update::FEED.into(), id: 1 }));
+        assert_eq!(update::FEED, "https://github.com/bryan-inagaki/code-alert/releases/latest/download/appcast.xml");
+        assert_eq!(e.update(Input::default(), now).fetch_update, None, "once");
+        assert!(act(&mut e, Act::UpdateCancel, now).cancel_update);
+        let snap = install(&mut e, now + Duration::from_secs(1));
+        assert_eq!(snap.fetch_update, Some(FetchUpdate { url: update::FEED.into(), id: 2 }), "a second install in the same run");
+    }
+
+    #[test]
+    fn the_click_does_nothing_unless_it_is_for_the_known_version_and_this_copy_can_install_and_is_idle() {
+        let now = Instant::now();
+        let mut e = able(now);
+        let snap = act(&mut e, Act::UpdateInstall { version: "98.0.0".into() }, now);
+        assert_eq!((snap.fetch_update.clone(), state(&snap)), (None, "idle"), "another version");
+        let mut e = told("99.0.0", "", now);
+        let snap = install(&mut e, now);
+        assert_eq!((snap.fetch_update.clone(), state(&snap)), (None, "idle"), "install false");
+        // Downloading, ready or failed: nothing more.
+        let mut e = able(now);
+        install(&mut e, now);
+        assert_eq!(install(&mut e, now).fetch_update, None, "downloading");
+        let mut e = ready(now);
+        assert_eq!(install(&mut e, now).fetch_update, None, "ready");
+        let mut e = able(now);
+        install(&mut e, now);
+        progress(&mut e, "failed", None, now);
+        let snap = install(&mut e, now);
+        assert_eq!((snap.fetch_update.clone(), state(&snap)), (None, "failed"));
+    }
+
+    #[test]
+    fn the_click_works_with_the_switch_off_and_the_version_put_off() {
+        let now = Instant::now();
+        let mut e = told("99.0.0", "99.0.0", now);
+        let mut s = e.settings.clone();
+        s.check_for_updates = false;
+        act(&mut e, Act::SetSettings { settings: Box::new(s) }, now);
+        assert_eq!(card(&act(&mut e, Act::Updater { able: true }, now)), Some(false));
+        let snap = install(&mut e, now);
+        assert!(snap.fetch_update.is_some());
+        assert_eq!(state(&snap), "downloading");
+        assert_eq!(card(&snap), Some(true), "the notice shows the install");
+    }
+
+    #[test]
+    fn what_the_feed_offers_is_let_through_only_for_the_clicked_version_from_this_projects_releases() {
+        let now = Instant::now();
+        let mut e = able(now);
+        install(&mut e, now);
+        let snap = found(&mut e, "99.0.0", ARCHIVE, now);
+        assert!(snap.download_update);
+        assert_eq!(state(&snap), "downloading");
+        assert!(!e.update(Input::default(), now).download_update, "once");
+        let long = format!("{}{}", update::ARCHIVES, "a".repeat(301 - update::ARCHIVES.len()));
+        let refused = [
+            ("99.0.1", ARCHIVE.to_string()),
+            ("v99.0.0", ARCHIVE.to_string()),
+            ("99.0.0", "https://example.com/bryan-inagaki/code-alert/releases/download/v99.0.0/a.zip".to_string()),
+            ("99.0.0", ARCHIVE.replace("https:", "http:")),
+            ("99.0.0", ARCHIVE.replace("github.com", "github.com.evil.example")),
+            ("99.0.0", ARCHIVE.replace("code-alert", "other-repo")),
+            ("99.0.0", ARCHIVE.replace("v99.0.0/", "v99.0.0@evil.example/")),
+            ("99.0.0", ARCHIVE.replace("v99.0.0/", "../../x/")),
+            ("99.0.0", ARCHIVE.replace("v99.0.0/", "%2e%2e/")),
+            ("99.0.0", ARCHIVE.replace("v99.0.0/", "v99.0.0\\")),
+            ("99.0.0", ARCHIVE.replace("Code-Alert-", "Code Alert ")),
+            ("99.0.0", ARCHIVE.replace("Code-Alert-", "Code\u{1}Alert-")),
+            ("99.0.0", long),
+        ];
+        for (version, url) in refused {
+            let mut e = able(now);
+            install(&mut e, now);
+            let snap = found(&mut e, version, &url, now);
+            assert!(!snap.download_update, "{version} {url:?}");
+            assert!(snap.cancel_update, "{version} {url:?}");
+            assert_eq!(state(&snap), "failed", "{version} {url:?}");
+            assert!(!note(&snap).install, "{version} {url:?}");
+        }
+    }
+
+    #[test]
+    fn a_report_for_another_install_or_out_of_turn_changes_nothing() {
+        let now = Instant::now();
+        let mut e = able(now);
+        install(&mut e, now);
+        let snap = act(&mut e, Act::UpdateFound { id: 2, version: "99.0.0".into(), url: ARCHIVE.into() }, now);
+        assert!(!snap.download_update);
+        let snap = act(&mut e, Act::UpdateProgress { id: 0, state: "failed".into(), part: None }, now);
+        assert_eq!(state(&snap), "downloading");
+        let snap = act(&mut e, Act::UpdateProgress { id: 2, state: "ready".into(), part: None }, now);
+        assert_eq!(state(&snap), "downloading");
+        // Idle: before any install, and after a cancel.
+        let mut e = able(now);
+        for a in [
+            Act::UpdateFound { id: 0, version: "99.0.0".into(), url: ARCHIVE.into() },
+            Act::UpdateProgress { id: 0, state: "ready".into(), part: None },
+            Act::UpdateProgress { id: 0, state: "failed".into(), part: None },
+        ] {
+            let snap = act(&mut e, a, now);
+            assert_eq!((state(&snap), snap.download_update, snap.cancel_update), ("idle", false, false));
+        }
+        install(&mut e, now);
+        act(&mut e, Act::UpdateCancel, now);
+        assert_eq!(state(&found(&mut e, "99.0.0", ARCHIVE, now)), "idle");
+        assert_eq!(state(&progress(&mut e, "failed", None, now)), "idle");
+        // Failed.
+        let mut e = able(now);
+        install(&mut e, now);
+        progress(&mut e, "failed", None, now);
+        let snap = found(&mut e, "99.0.0", ARCHIVE, now);
+        assert_eq!((state(&snap), snap.download_update, snap.cancel_update), ("failed", false, false));
+        let snap = progress(&mut e, "ready", None, now);
+        assert_eq!((state(&snap), snap.relaunch_update), ("failed", false));
+    }
+
+    #[test]
+    fn ready_comes_only_after_the_archive_was_let_through() {
+        let now = Instant::now();
+        let mut e = able(now);
+        install(&mut e, now);
+        assert_eq!(state(&progress(&mut e, "ready", None, now)), "downloading");
+    }
+
+    #[test]
+    fn the_download_shows_how_far_it_is() {
+        let now = Instant::now();
+        let mut e = able(now);
+        install(&mut e, now);
+        found(&mut e, "99.0.0", ARCHIVE, now);
+        let snap = progress(&mut e, "downloading", Some(40.0), now);
+        assert_eq!((state(&snap), note(&snap).part), ("downloading", Some(40)));
+        for odd in [Some(100.5), Some(250.0), Some(-1.0), Some(f64::NAN), None] {
+            assert_eq!(note(&progress(&mut e, "downloading", odd, now)).part, None, "{odd:?}");
+        }
+        assert_eq!(note(&progress(&mut e, "downloading", Some(100.0), now)).part, Some(100));
+        assert_eq!(note(&progress(&mut e, "ready", None, now)).part, None, "only while downloading");
+    }
+
+    #[test]
+    fn the_relaunch_waits_for_five_calm_seconds() {
+        let now = Instant::now();
+        // Calm for longer than five seconds before ready: at once.
+        let mut e = able(now);
+        let t = now + Duration::from_secs(10);
+        install(&mut e, t);
+        found(&mut e, "99.0.0", ARCHIVE, t);
+        let snap = progress(&mut e, "ready", None, t);
+        assert!(snap.relaunch_update);
+        assert_eq!(state(&snap), "ready");
+        assert!(!e.update(Input::default(), t + Duration::from_secs(1)).relaunch_update, "once");
+        // Ready at once after the engine started: five seconds later.
+        let mut e = ready(now);
+        let snap = e.update(Input::default(), now + Duration::from_secs(4));
+        assert!(!snap.relaunch_update);
+        assert!(snap.next_wake_ms.is_some_and(|ms| ms <= 1_000), "{:?}", snap.next_wake_ms);
+        assert!(e.update(Input::default(), now + Duration::from_secs(5)).relaunch_update);
+    }
+
+    #[test]
+    fn a_waiting_request_real_or_sample_holds_the_relaunch_and_starts_the_five_seconds_again() {
+        let now = Instant::now();
+        // A real request at four seconds.
+        let mut e = ready(now);
+        approval(&mut e.store, "s1", now + Duration::from_secs(4));
+        let snap = e.update(Input::default(), now + Duration::from_secs(4));
+        assert!(!snap.relaunch_update);
+        assert_eq!(card(&snap), Some(false), "a waiting request has the whole panel");
+        assert!(!e.update(Input::default(), now + Duration::from_secs(30)).relaunch_update, "held while it waits");
+        e.store.sessions.iter_mut().for_each(|s| s.pending = None);
+        let answered = now + Duration::from_secs(31);
+        assert!(!e.update(Input::default(), answered).relaunch_update);
+        assert!(!e.update(Input::default(), answered + Duration::from_millis(4_900)).relaunch_update);
+        assert!(e.update(Input::default(), answered + Duration::from_secs(5)).relaunch_update);
+        // Sample requests hold it too, until cleared.
+        let mut e = ready(now);
+        act(&mut e, Act::ShowSamples, now + Duration::from_secs(4));
+        assert!(!e.update(Input::default(), now + Duration::from_secs(20)).relaunch_update);
+        let cleared = now + Duration::from_secs(21);
+        assert!(!act(&mut e, Act::ClearSamples, cleared).relaunch_update);
+        assert!(e.update(Input::default(), cleared + Duration::from_secs(5)).relaunch_update);
+    }
+
+    #[test]
+    fn setup_does_not_hold_the_relaunch() {
+        let now = Instant::now();
+        let mut e = ready(now);
+        act(&mut e, Act::SetupAgain, now);
+        e.set_step(Some(TOUR_STEP), now);
+        if let Some(mut tour) = e.tour {
+            e.enter_tour_part(&mut tour, TourPart::Asks, now);
+            e.tour = Some(tour);
+        }
+        assert!(e.setup_running());
+        assert!(e.store.sessions.iter().any(|s| s.sample && s.key == TOUR_KEY && s.pending.is_some()), "the tour asks");
+        let snap = e.update(Input::default(), now + Duration::from_secs(5));
+        assert!(snap.relaunch_update);
+        assert_eq!(card(&snap), Some(false), "no notice while setup runs");
+    }
+
+    #[test]
+    fn cancel_stops_the_updater_once_and_the_person_can_install_again() {
+        let now = Instant::now();
+        let mut e = able(now);
+        install(&mut e, now);
+        let snap = act(&mut e, Act::UpdateCancel, now);
+        assert!(snap.cancel_update);
+        assert_eq!(state(&snap), "idle");
+        assert!(note(&snap).install);
+        assert!(!e.update(Input::default(), now).cancel_update, "once");
+        assert!(install(&mut e, now).fetch_update.is_some(), "installs again");
+        // Ready.
+        let mut e = ready(now);
+        let snap = act(&mut e, Act::UpdateCancel, now + Duration::from_secs(1));
+        assert_eq!((snap.cancel_update, snap.relaunch_update, state(&snap)), (true, false, "idle"));
+        assert!(!e.update(Input::default(), now + Duration::from_secs(10)).relaunch_update, "no relaunch after a cancel");
+        // Idle or failed: nothing.
+        let mut e = able(now);
+        assert!(!act(&mut e, Act::UpdateCancel, now).cancel_update);
+        install(&mut e, now);
+        progress(&mut e, "failed", None, now);
+        let snap = act(&mut e, Act::UpdateCancel, now);
+        assert_eq!((snap.cancel_update, state(&snap)), (false, "failed"));
+    }
+
+    /// The install failed in `e`: `failed`, `cancel_update` once, and `install` false for the rest
+    /// of the run, also after a new report from Swift.
+    fn assert_failed(e: &mut Engine, snap: Snapshot, now: Instant, why: &str) {
+        assert_eq!(state(&snap), "failed", "{why}");
+        assert!(snap.cancel_update, "{why}");
+        assert!(!snap.relaunch_update && !snap.download_update, "{why}");
+        assert!(!note(&snap).install, "{why}");
+        assert!(!e.update(Input::default(), now).cancel_update, "{why}: once");
+        let snap = act(e, Act::Updater { able: true }, now);
+        assert!(!note(&snap).install, "{why}: also after a new updater report");
+        assert_eq!(install(e, now).fetch_update, None, "{why}");
+    }
+
+    #[test]
+    fn a_failure_a_silent_download_and_a_relaunch_that_did_not_happen_each_fail_the_install() {
+        let now = Instant::now();
+        // Swift says it failed.
+        let mut e = able(now);
+        install(&mut e, now);
+        let snap = progress(&mut e, "failed", None, now);
+        assert_failed(&mut e, snap, now, "reported");
+        // Ready, then failed.
+        let mut e = ready(now);
+        let snap = progress(&mut e, "failed", None, now);
+        assert_failed(&mut e, snap, now, "failed when ready");
+        // Sixty seconds of downloading with no report of the current install.
+        let mut e = able(now);
+        install(&mut e, now);
+        let snap = e.update(Input::default(), now + Duration::from_secs(50));
+        assert!(snap.next_wake_ms.is_some_and(|ms| ms <= 10_000), "{:?}", snap.next_wake_ms);
+        assert_eq!(state(&snap), "downloading");
+        // A report of the current install starts the wait again; one of another does not.
+        found(&mut e, "99.0.0", ARCHIVE, now + Duration::from_secs(50));
+        act(&mut e, Act::UpdateProgress { id: 9, state: "downloading".into(), part: Some(1.0) }, now + Duration::from_secs(100));
+        assert_eq!(state(&e.update(Input::default(), now + Duration::from_secs(109))), "downloading");
+        let t = now + Duration::from_secs(110);
+        let snap = e.update(Input::default(), t);
+        assert_failed(&mut e, snap, t, "silent");
+        // Sixty seconds after the word to relaunch, this copy still runs.
+        let mut e = ready(now);
+        let relaunched = now + Duration::from_secs(5);
+        assert!(e.update(Input::default(), relaunched).relaunch_update);
+        let snap = e.update(Input::default(), relaunched + Duration::from_secs(55));
+        assert!(snap.next_wake_ms.is_some_and(|ms| ms <= 5_000), "{:?}", snap.next_wake_ms);
+        assert_eq!(state(&snap), "ready");
+        let t = relaunched + Duration::from_secs(60);
+        let snap = e.update(Input::default(), t);
+        assert_failed(&mut e, snap, t, "no relaunch");
+    }
+
+    #[test]
+    fn while_installing_the_news_is_held_and_no_look_is_asked_for() {
+        let now = Instant::now();
+        let h = home("held");
+        Settings { onboarded: true, update_skipped: "99.0.0".into(), check_for_updates: false, ..Default::default() }.save(&paths::settings_path(&h));
+        let mut e = live(&h, true, now);
+        let snap = act(&mut e, Act::CheckUpdateNow, now);
+        assert!(snap.check_update.is_some());
+        act(&mut e, Act::LatestRelease { tag: "v99.0.0".into() }, now);
+        act(&mut e, Act::Updater { able: true }, now);
+        assert_eq!(card(&e.update(Input::default(), now)), Some(false), "switched off and put off");
+        // A look the person asked for, still out, then the click.
+        act(&mut e, Act::CheckUpdateNow, now + Duration::from_secs(1));
+        let snap = install(&mut e, now + Duration::from_secs(2));
+        assert_eq!(card(&snap), Some(true), "shown while installing, whatever the switch and Later say");
+        assert_eq!(snap.update_check, Some("checking"));
+        for (i, tag) in ["v99.1.0", "v0.0.1", "v99.0.0", "", "junk"].into_iter().enumerate() {
+            let t = now + Duration::from_secs(3 + i as u64);
+            let snap = act(&mut e, Act::LatestRelease { tag: tag.into() }, t);
+            assert_eq!(note(&snap).version, "99.0.0", "{tag:?}");
+            assert_eq!(snap.update_check, Some("checking"), "{tag:?}");
+            let snap = act(&mut e, Act::CheckUpdateNow, t);
+            assert_eq!(snap.check_update, None, "{tag:?}: Check Now does nothing");
+        }
+        // Later does nothing.
+        let mut e = able(now);
+        install(&mut e, now);
+        act(&mut e, Act::UpdateLater { version: "99.0.0".into() }, now);
+        assert_eq!(e.settings.update_skipped, "");
+        // The day's turn is not asked for, from downloading to ready.
+        let mut e = able(now);
+        let mut t = now;
+        install(&mut e, t);
+        found(&mut e, "99.0.0", ARCHIVE, t);
+        let day = now + UPDATE_EVERY + Duration::from_secs(60);
+        while t < day {
+            t += Duration::from_secs(50);
+            let snap = progress(&mut e, "downloading", Some(10.0), t);
+            assert_eq!(snap.check_update, None);
+            assert!(snap.next_wake_ms.is_some_and(|ms| ms >= 100), "no busy wake for an overdue look");
+        }
+        // Held by a waiting request, so ready lasts.
+        approval(&mut e.store, "s1", t);
+        progress(&mut e, "ready", None, t);
+        let snap = e.update(Input::default(), t + Duration::from_secs(1));
+        assert_eq!((snap.check_update.clone(), state(&snap), card(&snap)), (None, "ready", Some(false)));
+        // After a cancel the day's look, long due, goes out.
+        assert!(act(&mut e, Act::UpdateCancel, t + Duration::from_secs(2)).check_update.is_some());
+    }
+
+    #[test]
+    fn the_install_pictures_show_their_state_and_ask_nothing() {
+        let now = Instant::now();
+        for (name, install, state, part) in [("update", true, "idle", None), ("update-installing", true, "downloading", Some(40)), ("update-failed", false, "failed", None)] {
+            let config = Config { mode: "demo".into(), demo: name.into(), greet: false };
+            let mut e = Engine::start(&config, Arc::new(|| {})).unwrap();
+            let snap = e.update(Input::default(), now);
+            assert_eq!(snap.sessions.len(), demo_store_calm(now).sessions.len(), "{name}");
+            let n = note(&snap).clone();
+            assert!(n.card, "{name}");
+            assert!(update::newer(&n.version, CURRENT).is_some(), "{name}");
+            assert_eq!((n.install, n.state, n.part), (install, state, part), "{name}");
+            // Held open for an hour: nothing times out, nothing is asked of the network or the updater.
+            for a in [Act::UpdateInstall { version: n.version.clone() }, Act::CheckUpdateNow, Act::UpdateCancel] {
+                let snap = act(&mut e, a, now + Duration::from_secs(3600));
+                assert_eq!((snap.check_update.clone(), snap.fetch_update.clone(), snap.cancel_update, snap.download_update, snap.relaunch_update), (None, None, false, false, false), "{name}");
+                assert_eq!((note(&snap).state, note(&snap).part), (state, part), "{name}");
+            }
+        }
     }
 }
