@@ -21,6 +21,17 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     private var mayCheck = false
     /// The engine said to relaunch and Sparkle was told to install: quitting now is part of it.
     private var relaunching = false
+    /// A `fetch_update` waiting for the session before it to end; its id is not taken until then,
+    /// so nothing that session still says is reported under the new id.
+    private var pending: FetchUpdate?
+    /// Sparkle's installer may be set to install at quit and no held question can stop it yet:
+    /// from the start of unpacking (or the go-ahead for an update already downloaded) until the
+    /// ready question arrives or the session ends. SPUUserDriver.h: after extraction starts the
+    /// download can no longer be cancelled, and "if the application terminates on its own, Sparkle
+    /// will attempt to automatically install the update".
+    private var armed = false
+    /// A quit waiting for the installer to be disarmed (MA19.5).
+    private var quitWaiter: (() -> Void)?
 
     // What Sparkle handed over and is waiting on.
     private var heldFound: ((SPUUserUpdateChoice) -> Void)?
@@ -48,6 +59,7 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     /// engine, once.
     func start() {
         let bundle = Bundle.main
+        Updater.forgetSkipped()
         var able = false
         if let why = Updater.cannotInstall(bundle) {
             debug("updater not started: \(why)")
@@ -140,6 +152,9 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
         if snap.download_update, let reply = heldFound {
             debug("updater: download")
             heldFound = nil
+            // Already downloaded: the go-ahead goes straight on to unpacking and the ready question.
+            // (An update already installing is refused when found, never answered with install.)
+            if heldStage == .downloaded { armed = true }
             reply(.install)
         }
         if snap.relaunch_update, let reply = heldReady {
@@ -152,28 +167,35 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
 
     private func fetch(_ word: FetchUpdate, tries: Int = 0) {
         guard let sparkle else { return }
-        if id != word.id {
-            // Whatever an earlier install left is ended first.
+        if pending?.id != word.id {
+            // Whatever an earlier install left is ended first; its id is no longer reported.
             end()
-            id = word.id
+            pending = word
         }
         guard let url = URL(string: word.url), url.scheme == "https" else {
+            pending = nil
+            id = word.id
             failed("the feed's address is not https")
             return
         }
-        // A session that is still ending (after a cancel) is waited for, a little.
-        if sparkle.sessionInProgress || !sparkle.canCheckForUpdates {
-            guard tries < 20 else {
-                failed("the updater is busy")
+        // The session before (after a cancel, it may still be unpacking) is waited for, up to 20
+        // seconds; the new id is taken only once it has ended.
+        if sparkle.sessionInProgress || !sparkle.canCheckForUpdates || armed {
+            guard tries < 40 else {
+                pending = nil
+                id = word.id
+                failed("the updater is still busy with the install before")
                 return
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-                guard let self, self.id == word.id else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.pending?.id == word.id else { return }
                 self.fetch(word, tries: tries + 1)
             }
             return
         }
         debug("updater: fetch \(word.url) for install \(word.id)")
+        pending = nil
+        id = word.id
         feed = word.url
         mayCheck = true
         expected = 0
@@ -185,33 +207,66 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     /// Ends the install: stops what runs, answers every held question so that nothing is installed
     /// now or at quit, and reports nothing more for it (MA19.3 `cancel_update`).
     ///
-    /// A found version is dismissed, not skipped, so no skipped version is kept (ST8.9); only when
-    /// Sparkle says it already began installing is it skipped, since a dismissed update in that
-    /// stage is still installed when the app quits. A version ready to install is skipped: that
-    /// cancels the install, where dismissing it would leave it to be installed at quit.
+    /// A found version is dismissed, not skipped: it is not downloaded yet, or downloaded and not
+    /// installing (an update already installing is refused when found), and SPUUserDriver.h says
+    /// a dismissed update in those stages is only kept, not installed. A version ready to install is
+    /// skipped: that cancels the install and, the header says, does not skip the version, where
+    /// dismissing it would leave it to be installed at quit. While unpacking nothing can be
+    /// answered yet; the ready question that follows is answered with skip because no id is held.
     @discardableResult
     private func end() -> Bool {
-        let had = id != nil || heldFound != nil || heldReady != nil || cancelCheck != nil || cancelDownload != nil
+        let had = id != nil || pending != nil || heldFound != nil || heldReady != nil || cancelCheck != nil || cancelDownload != nil || armed
         id = nil
+        pending = nil
         mayCheck = false
-        let check = cancelCheck, download = cancelDownload, found = heldFound, ready = heldReady, stage = heldStage
+        let check = cancelCheck, download = cancelDownload, found = heldFound, ready = heldReady
         cancelCheck = nil
         cancelDownload = nil
         heldFound = nil
         heldReady = nil
         check?()
         download?()
-        found?(stage == .installing ? .skip : .dismiss)
+        found?(.dismiss)
         ready?(.skip)
         return had
     }
 
     /// The app is quitting by a route other than the engine's word to relaunch (MA19.5): the
-    /// session ends as for `cancel_update`, so the copy that starts next is this one. Returns
-    /// whether there was anything to end, so the quit can give Sparkle a moment to hear it.
-    func endForQuit() -> Bool {
+    /// session ends as for `cancel_update`, so the copy that starts next is this one. Returns false
+    /// when the app may quit at once; otherwise `done` is called when it may. Sparkle is given half
+    /// a second to tell its installer; while it is unpacking, the quit waits for the ready question
+    /// (answered with skip) or the end of the session, for at most 15 seconds.
+    func endForQuit(done: @escaping () -> Void) -> Bool {
         guard sparkle != nil, !relaunching else { return false }
-        return end()
+        let wait = armed
+        guard end() else { return false }
+        if wait {
+            debug("updater: quit waits for the unpacking to end")
+            quitWaiter = done
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                if self?.quitWaiter != nil { debug("updater: quit stopped waiting") }
+                self?.disarmed()
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: done)
+        }
+        return true
+    }
+
+    /// The installer can no longer install by itself at quit: a quit waiting for that goes on.
+    private func disarmed() {
+        armed = false
+        guard let done = quitWaiter else { return }
+        quitWaiter = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: done)
+    }
+
+    /// Takes away any version Sparkle noted as skipped, so none is kept (Settings ST8.9). Sparkle
+    /// notes one only when an update that had begun installing is answered with skip; the keys are
+    /// Sparkle's own, in this app's defaults. Done again a moment later, after Sparkle has written.
+    static func forgetSkipped() {
+        let keys = ["SUSkippedVersion", "SUSkippedMajorVersion", "SUSkippedMajorSubreleaseVersion"]
+        for key in keys { UserDefaults.standard.removeObject(forKey: key) }
     }
 
     // ------------------------------------------------------------------
@@ -261,9 +316,19 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
 
     func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) {
         cancelCheck = nil
+        // An update from an earlier session that already began installing: SPUUserDriver.h says
+        // install here "may send a quit event to the application and relaunch it immediately",
+        // without the ready question, so it is never answered with install. Skip cancels it.
+        if state.stage == .installing {
+            reply(.skip)
+            Updater.forgetSkipped()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { Updater.forgetSkipped() }
+            failed("an earlier install was already under way")
+            return
+        }
         guard let id else {
             // Not asked for by the engine: nothing is installed.
-            reply(state.stage == .installing ? .skip : .dismiss)
+            reply(.dismiss)
             return
         }
         heldFound = reply
@@ -282,12 +347,14 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
 
     func showUpdateNotFoundWithError(_ error: any Error, acknowledgement: @escaping () -> Void) {
         cancelCheck = nil
+        disarmed()
         failed("no update found: \(error.localizedDescription)")
         acknowledgement()
     }
 
     func showUpdaterError(_ error: any Error, acknowledgement: @escaping () -> Void) {
         cancelCheck = nil
+        disarmed()
         failed(error.localizedDescription)
         acknowledgement()
     }
@@ -311,8 +378,10 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
     }
 
     func showDownloadDidStartExtractingUpdate() {
-        // The download can no longer be stopped this way; unpacking counts as the end of it.
+        // The download can no longer be cancelled, and the installer may now install at quit until
+        // the ready question is answered; unpacking counts as the end of the download.
         cancelDownload = nil
+        armed = true
         downloading(100)
     }
 
@@ -322,9 +391,13 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
 
     func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         guard id != nil else {
+            // Cancelled or quitting while it unpacked: skip cancels the install without skipping the version.
             reply(.skip)
+            disarmed()
             return
         }
+        // From here a held question stops the install (end() answers it with skip).
+        armed = false
         heldReady = reply
         // No password is ever asked for: the write check is made again before saying ready (ST8.9).
         guard Updater.writable(Bundle.main) else {
@@ -348,6 +421,7 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
         cancelDownload = nil
         heldFound = nil
         heldReady = nil
+        disarmed()
     }
 
     // ------------------------------------------------------------------

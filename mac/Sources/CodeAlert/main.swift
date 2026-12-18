@@ -150,14 +150,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Every quit but the engine's word to relaunch ends an install under way first, so that the
-    /// copy that starts next is this one (Shell MA19.5, Settings ST8.13). Sparkle is given a moment
-    /// to tell its installer before the app is gone.
+    /// copy that starts next is this one (Shell MA19.5, Settings ST8.13). The quit waits until the
+    /// updater says its installer has heard (see `Updater.endForQuit`).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard AppModel.shared?.updater?.endForQuit() == true else { return .terminateNow }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+        let waits = AppModel.shared?.updater?.endForQuit(done: {
             sender.reply(toApplicationShouldTerminate: true)
-        }
-        return .terminateLater
+        })
+        return waits == true ? .terminateLater : .terminateNow
     }
 
     func applicationWillTerminate(_ notification: Notification) {
