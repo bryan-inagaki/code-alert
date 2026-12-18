@@ -1,0 +1,27 @@
+# The Mac half of the checks, called from ci.yml: the Rust tests on the system the app runs on,
+# then a full build of the app. Without a signing identity the build script signs for the runner
+# only and stops before notarising, so this proves the Rust library, the Swift app and the bundle
+# all still build. It holds no secret and publishes nothing.
+name: Mac build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Tests and build
+    # The app needs macOS 15 and Swift 6 (mac/Package.swift).
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      # Held to one exact commit (v7.0.1), so a moved tag cannot change what runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Rust tests
+        run: cd app && cargo test --locked
+      - name: Build the app
+        run: sh mac/scripts/build.sh

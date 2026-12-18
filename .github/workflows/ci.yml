@@ -1,6 +1,11 @@
 # Checks every pull request, and main after each merge. It tests only. It holds no signing
 # identity, notary profile or update key, and it publishes nothing; a release is still made by
 # hand (mac/scripts/build.sh, then release.sh).
+#
+# One check, "CI passed", says whether a pull request may merge, and it is the only one the
+# branch rule needs to name. The Rust tests must always pass. The Mac build must pass too when the
+# change could break it; for any other change it still runs and reports, but a Mac runner that is
+# slow to start does not hold the merge.
 name: CI
 
 on:
@@ -18,31 +23,81 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Does this change touch what only a Mac can check? The Swift app, the build scripts, these
+  # workflows, the C interface Swift links against, or the Rust package's own settings.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mac: ${{ steps.look.outputs.mac }}
+    steps:
+      # Held to one exact commit (v7.0.1), so a moved tag cannot change what runs here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          # A pull request is checked out as its merge into the base branch; the commit before
+          # that merge is the base, so two commits are enough to list what the request changes.
+          fetch-depth: 2
+      - id: look
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          mac=true
+          if [ "$EVENT" = pull_request ]; then
+            if ! git diff --name-only HEAD^1 HEAD \
+              | grep -Eq '^(mac/|\.github/|app/src/ffi\.rs$|app/Cargo\.(toml|lock)$|app/build\.rs$)'; then
+              mac=false
+            fi
+          fi
+          echo "mac=$mac" >> "$GITHUB_OUTPUT"
+          echo "The Mac build must pass for this change: $mac"
+
   # The quick answer: the Rust core's tests, on a Linux runner, which starts in seconds.
   rust-tests:
     name: Rust tests
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      # Held to one exact commit (v7.0.1), so a moved tag cannot change what runs here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - run: cd app && cargo test --locked
 
-  # The same tests on the system the app runs on, then a full build of the app. Without a signing
-  # identity the script signs for the runner only and stops before notarising, so this proves the
-  # Rust library, the Swift app and the bundle all still build. Mac runners can be slow to start.
-  mac-build:
-    name: Mac tests and build
-    # The app needs macOS 15 and Swift 6 (mac/Package.swift).
-    runs-on: macos-15
-    timeout-minutes: 30
+  # The Mac build, when the change could break it: "CI passed" waits for this one.
+  mac-required:
+    name: Mac (required)
+    needs: changes
+    if: needs.changes.outputs.mac == 'true'
+    uses: ./.github/workflows/mac-build.yml
+
+  # The same build for every other change: it reports, and nothing waits for it.
+  mac-advisory:
+    name: Mac (not required)
+    needs: changes
+    if: needs.changes.outputs.mac != 'true'
+    uses: ./.github/workflows/mac-build.yml
+
+  ci-passed:
+    name: CI passed
+    needs: [changes, rust-tests, mac-required]
+    # Runs even when a job before it failed or was skipped, so it always gives an answer.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-      - name: Rust tests
-        run: cd app && cargo test --locked
-      - name: Build the app
-        run: sh mac/scripts/build.sh
+      - env:
+          CHANGES: ${{ needs.changes.result }}
+          MAC_NEEDED: ${{ needs.changes.outputs.mac }}
+          RUST: ${{ needs.rust-tests.result }}
+          MAC: ${{ needs.mac-required.result }}
+        run: |
+          echo "what changed: $CHANGES; Mac build must pass: $MAC_NEEDED; Rust tests: $RUST; Mac build: $MAC"
+          [ "$CHANGES" = success ] || { echo "Could not tell what changed."; exit 1; }
+          [ "$RUST" = success ] || { echo "The Rust tests did not pass."; exit 1; }
+          if [ "$MAC_NEEDED" = false ]; then
+            echo "This change does not touch the Mac side; its build is not required."
+          elif [ "$MAC" != success ]; then
+            echo "This change touches the Mac side and its build did not pass."
+            exit 1
+          fi
