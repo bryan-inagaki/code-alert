@@ -42,6 +42,18 @@ A panel at the top of the screen that shows what your coding agents are doing.
   `sh mac/scripts/release.sh` turns the notarised zip into the signed
   `appcast.xml`; it publishes nothing. It signs with the update key in the
   releaser's Keychain; the public half is `mac/scripts/update-key.pub`.
+- Checks on GitHub: `.github/workflows/ci.yml` runs the Rust tests on Linux and
+  the tests and a full build on a Mac, for every pull request and for `main`.
+  `main` takes changes only through a pull request whose `CI passed` check is
+  green. The workflows hold no secret and publish nothing; keep it that way.
+- Before a release: `sh mac/scripts/preflight.sh` says whether `main` is ready
+  (on `main`, nothing uncommitted, level with GitHub, no tag yet, `CI passed`
+  green, the version's milestone empty). It changes nothing.
+- A merge is not a release. Fixes and features merge to `main` as they are
+  finished, each in the GitHub milestone named after the version it will ship
+  in. The version in `app/Cargo.toml` is raised once, in its own pull request,
+  when that milestone is empty. Label a pull request `feature` or `bug` so the
+  release's notes can be drafted from it (`.github/release.yml`).
 - `swift build` by itself only links after the Rust library has been built
   (the script does both), and it needs to write outside what a sandboxed
   shell allows.
