@@ -36,3 +36,11 @@ jobs:
       # notarising, so this proves the Rust library, the Swift app and the bundle all still build.
       - name: Build the app
         run: sh mac/scripts/build.sh
+
+  # A passing test of whether this account is given any hosted runner. Removed before merging.
+  runner-probe:
+    name: Runner probe (temporary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "A hosted Linux runner picked this up."
