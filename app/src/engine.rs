@@ -36,7 +36,7 @@ const MANUAL_HOLD: Duration = Duration::from_secs(4);
 const IDLE_SIDE: f32 = 52.0;
 /// How long the panel stays open when the app starts: long enough to see that it did.
 const GREET: Duration = Duration::from_secs(4);
-/// The same, while it offers to connect the agents: long enough to read the offer and reach it.
+/// The same, while setup runs: long enough to read its first step and reach it.
 const GREET_OFFER: Duration = Duration::from_secs(20);
 /// Time between checks that the hooks are still in place.
 const HOOK_CHECK: Duration = Duration::from_secs(20);
@@ -61,6 +61,9 @@ pub const PILL_SIDE: f32 = 140.0;
 pub const PILL_MARKS: usize = 4;
 /// Width of the pill's middle on screens without a notch.
 pub const NO_NOTCH_GAP: f32 = 10.0;
+
+/// The steps of the guided setup, in order (Panel PN14.2).
+pub const SETUP_STEPS: [&str; 5] = ["welcome", "connect", "sounds", "behaviour", "tour"];
 
 type Rgb = [u8; 3];
 
@@ -135,8 +138,14 @@ pub enum Act {
     Remove { ses: SesId },
     OpenSettings,
     ToggleSounds,
-    SetUpAgents,
-    SkipSetUp,
+    /// Setup: on to the next step, or finish on the last.
+    SetupNext,
+    /// Setup: back one step.
+    SetupBack,
+    /// Setup: end it from any step.
+    SetupSkip,
+    /// "Show Setup Again": start setup at its first step.
+    SetupAgain,
     /// The pill was clicked, or "Open Panel" chosen.
     Toggle,
     /// Escape was pressed in the panel.
@@ -361,6 +370,19 @@ pub struct Empty {
     pub found: Vec<String>,
 }
 
+/// The guided setup while it runs (Panel PN14.3).
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SetupView {
+    /// The step's name, one of `SETUP_STEPS`.
+    pub step: &'static str,
+    /// Its number, from 1.
+    pub number: usize,
+    /// How many steps there are.
+    pub count: usize,
+    /// A real request waits on a card, so setup is one line above the list (PN14.8).
+    pub aside: bool,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct AgentRow {
     pub id: String,
@@ -418,6 +440,8 @@ pub struct Snapshot {
     /// The closed pill, when there is a session to show.
     pub pill: Option<Pill>,
     pub empty: Option<Empty>,
+    /// The guided setup, while it runs.
+    pub setup: Option<SetupView>,
     pub sessions: Vec<Card>,
     /// A card whose answer did not take effect, to flash briefly.
     pub flash: Option<ReqId>,
@@ -507,6 +531,10 @@ pub struct Engine {
     update_next: Option<Instant>,
     /// The newer version that was found.
     update: Option<String>,
+    /// A person started this copy (`greet`), so setup may run in it (PN14.1).
+    greeted: bool,
+    /// The setup step, as a place in `SETUP_STEPS`, while setup runs. Kept in memory only.
+    setup: Option<usize>,
 }
 
 fn remaining(until: Instant, now: Instant) -> Duration {
@@ -617,6 +645,8 @@ impl Engine {
             looks_for_updates: false,
             update_next: None,
             update: None,
+            greeted: false,
+            setup: None,
         }
     }
 
@@ -695,9 +725,75 @@ impl Engine {
         for id in ids {
             self.connect(id);
         }
+        self.connected();
+        self.refresh_statuses(now);
+    }
+
+    /// After a connect: outside setup it counts as being set up; during setup only finishing or skipping does (PN14.10).
+    fn connected(&mut self) {
+        if !self.setup_running() {
+            self.settings.onboarded = true;
+        }
+        self.save_settings();
+    }
+
+    // ------------------------------------------------------------------
+    // Setup
+    // ------------------------------------------------------------------
+
+    /// Setup can run only in a live engine a person started (PN14.1).
+    fn setup_can_run(&self) -> bool {
+        self.live && self.greeted
+    }
+
+    fn setup_running(&self) -> bool {
+        self.setup.is_some()
+    }
+
+    fn setup_next(&mut self) {
+        match self.setup {
+            Some(at) if at + 1 < SETUP_STEPS.len() => self.setup = Some(at + 1),
+            Some(_) => self.finish_setup(),
+            None => {}
+        }
+    }
+
+    fn setup_back(&mut self) {
+        if let Some(at) = self.setup {
+            self.setup = Some(at.saturating_sub(1));
+        }
+    }
+
+    fn setup_skip(&mut self) {
+        if self.setup_running() {
+            self.finish_setup();
+        }
+    }
+
+    /// "Show Setup Again": from the first step, whatever `onboarded` says, with the panel open.
+    fn setup_again(&mut self, now: Instant) {
+        if !self.setup_can_run() {
+            return;
+        }
+        self.setup = Some(0);
+        self.open = true;
+        self.opened = Opened::Manual;
+        self.pin_until = Some(now + MANUAL_HOLD);
+        self.left_since = None;
+    }
+
+    /// Finishing or skipping: the person is set up, and a launch no longer starts setup.
+    fn finish_setup(&mut self) {
+        self.setup = None;
         self.settings.onboarded = true;
         self.save_settings();
-        self.refresh_statuses(now);
+    }
+
+    fn setup_view(&self) -> Option<SetupView> {
+        let at = self.setup?;
+        // Only a real request steps setup aside; the tour's own sample does not.
+        let aside = self.store.sessions.iter().any(|s| !s.sample && s.pending.is_some());
+        Some(SetupView { step: SETUP_STEPS[at], number: at + 1, count: SETUP_STEPS.len(), aside })
     }
 
     fn check_hooks(&mut self, now: Instant) {
@@ -930,11 +1026,10 @@ impl Engine {
                 self.settings.sounds_on = !self.settings.sounds_on;
                 self.save_settings();
             }
-            Act::SetUpAgents => self.connect_all(now),
-            Act::SkipSetUp => {
-                self.settings.onboarded = true;
-                self.save_settings();
-            }
+            Act::SetupNext => self.setup_next(),
+            Act::SetupBack => self.setup_back(),
+            Act::SetupSkip => self.setup_skip(),
+            Act::SetupAgain => self.setup_again(now),
             Act::Toggle => self.toggle(now),
             Act::Escape => {
                 if self.open {
@@ -965,8 +1060,7 @@ impl Engine {
             }
             Act::Connect { id } => {
                 self.connect(&id);
-                self.settings.onboarded = true;
-                self.save_settings();
+                self.connected();
                 self.refresh_statuses(now);
             }
             Act::Disconnect { id } => {
@@ -1047,8 +1141,8 @@ impl Engine {
     }
 
     fn hidden(&self, now: Instant) -> bool {
-        // The offer to connect is the one thing a new person has to find, so it is not hidden.
-        self.settings.hide_when_idle && !self.open && !self.offering() && self.quiet_since.map(|t| now.saturating_duration_since(t) >= IDLE_HIDE).unwrap_or(false)
+        // Setup is the one thing a new person has to find, so it is not hidden.
+        self.settings.hide_when_idle && !self.open && !self.setup_running() && self.quiet_since.map(|t| now.saturating_duration_since(t) >= IDLE_HIDE).unwrap_or(false)
     }
 
     /// The agents found on this Mac that have none of Code Alert's hooks.
@@ -1059,18 +1153,17 @@ impl Engine {
         AGENTS.iter().filter(|a| self.statuses.get(a.id) == Some(&Status::Missing)).map(|a| a.name.to_string()).collect()
     }
 
-    /// Whether the panel offers to connect the agents: some were found, and the person has not yet
-    /// connected them or said no.
-    fn offering(&self) -> bool {
-        !self.settings.onboarded && !self.unconnected().is_empty()
-    }
-
     /// Opens the panel once when the app starts, so that starting it can be seen: on a screen with
     /// a notch a closed pill with no session is exactly behind the notch. It closes by itself.
+    /// On a first launch it starts setup (PN14.1).
     fn greet(&mut self, now: Instant) {
+        self.greeted = true;
+        if self.setup_can_run() && !self.settings.onboarded {
+            self.setup = Some(0);
+        }
         self.open = true;
         self.opened = Opened::Done;
-        self.pin_until = Some(now + if self.offering() { GREET_OFFER } else { GREET });
+        self.pin_until = Some(now + if self.setup_running() { GREET_OFFER } else { GREET });
         self.left_since = None;
         if let Some((file, volume)) = self.sounds.pick("app_start", &self.settings) {
             self.play.push(PlaySound { path: file.display().to_string(), volume });
@@ -1092,7 +1185,7 @@ impl Engine {
     }
 
     fn has_content(&self) -> bool {
-        !self.store.sessions.is_empty() || !self.settings.onboarded
+        !self.store.sessions.is_empty() || self.setup_running()
     }
 
     /// Records which cards the front end found on screen, and marks their text as read where it can all be seen.
@@ -1262,8 +1355,8 @@ impl Engine {
     fn pill(&self, now: Instant) -> Option<Pill> {
         let store = &self.store;
         let order = store.ordered();
-        if order.is_empty() && self.offering() {
-            // Nothing running and the agents not yet connected: say who this is and what there is to do.
+        if order.is_empty() && self.setup_running() {
+            // Nothing running and setup not finished: say who this is and what there is to do.
             return Some(Pill { name: None, words: "Code Alert".to_string(), words_color: TEXT, marks: vec![], status: "Set up".to_string(), status_color: WORK, logo: false });
         }
         if order.is_empty() {
@@ -1373,7 +1466,7 @@ impl Engine {
         if hidden {
             return (notch, h, middle);
         }
-        if self.store.sessions.is_empty() && !self.offering() {
+        if self.store.sessions.is_empty() && !self.setup_running() {
             // Nothing running: a short wing each side of the middle, so the app can be seen to be there.
             return (middle + IDLE_SIDE * 2.0, h, middle);
         }
@@ -1641,9 +1734,9 @@ impl Engine {
         } else {
             format!("{} session{}", store.sessions.len(), if store.sessions.len() == 1 { "" } else { "s" })
         };
-        let unconnected = self.unconnected();
-        let offer = self.offering();
-        let empty = (store.sessions.is_empty() || offer).then(|| Empty { connect: offer, found: unconnected });
+        // Setup takes the place of the empty panel, and nothing offers to connect outside it.
+        let empty = (store.sessions.is_empty() && !self.setup_running()).then(|| Empty { connect: false, found: self.unconnected() });
+        let setup = self.setup_view();
         let sessions = store.ordered().into_iter().enumerate().map(|(place, i)| self.card_of(&store.sessions[i], place == 0, now)).collect();
         let approval_waiting = store.sessions.iter().any(|s| s.pending.as_ref().map(|p| p.ask != Ask::Question).unwrap_or(false));
         Snapshot {
@@ -1660,6 +1753,7 @@ impl Engine {
             summary_need: waiting > 0 || stalled > 0,
             pill,
             empty,
+            setup,
             sessions,
             flash: self.flash.as_ref().map(|(r, _)| ReqId::of(r)),
             hotkeys_base: self.live && self.settings.shortcuts_on,
@@ -1731,6 +1825,9 @@ mod tests {
     fn before_the_agents_are_connected_the_pill_can_be_seen_beside_the_notch() {
         let now = Instant::now();
         let mut e = before_setup(false, now);
+        // Setup runs on a first launch by a person (PN14.1); the pill is looked at closed.
+        e.greet(now);
+        e.open = false;
         let snap = e.snapshot(now);
         assert!(snap.pill_w > snap.middle_w, "the pill reaches past the notch");
         let pill = snap.pill.expect("a pill with something to read");
@@ -2363,5 +2460,289 @@ mod seconds_tests {
         assert_eq!(seconds(f32::NAN), Duration::ZERO);
         assert_eq!(seconds(-4.0), Duration::ZERO);
         assert_eq!(seconds(6.0), Duration::from_secs(6));
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use super::*;
+    use crate::proto::Envelope;
+    use serde_json::json;
+    use std::path::Path;
+
+    /// A home folder of its own, with the given agents' folders in it so they count as found.
+    fn home_with(tag: &str, agents: &[&str]) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("code-alert-setup-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        for id in agents {
+            std::fs::create_dir_all(home.join(agents::find(id).unwrap().detect_dir)).unwrap();
+        }
+        home
+    }
+
+    /// A live engine as `start` makes it over `home`, started by a person (`greet`) or not.
+    fn live(home: &Path, greet: bool, now: Instant) -> Engine {
+        let settings = Settings::load(&paths::settings_path(home));
+        let mut e = Engine::with(true, home.to_path_buf(), settings, Store::default(), None, now);
+        e.refresh_statuses(now);
+        if greet {
+            e.greet(now);
+        }
+        e
+    }
+
+    fn act(e: &mut Engine, a: Act, now: Instant) -> Snapshot {
+        e.update(Input { actions: vec![a], ..Default::default() }, now)
+    }
+
+    fn step(snap: &Snapshot) -> Option<&'static str> {
+        snap.setup.as_ref().map(|s| s.step)
+    }
+
+    fn saved(home: &Path) -> Settings {
+        Settings::load(&paths::settings_path(home))
+    }
+
+    fn with_onboarded(home: &Path) {
+        Settings { onboarded: true, ..Default::default() }.save(&paths::settings_path(home));
+    }
+
+    fn real_session(store: &mut Store, session: &str, now: Instant) {
+        let payload = json!({"session_id": session});
+        let env = Envelope { v: 1, source: "claude".into(), event: "SessionStart".into(), payload, ctx: Default::default(), wait: false };
+        store.apply(&env, 0, &Settings::default(), now);
+    }
+
+    #[test]
+    fn a_first_launch_by_a_person_starts_setup_at_welcome_whether_or_not_agents_are_found() {
+        let now = Instant::now();
+        for (tag, found) in [("none", vec![]), ("two", vec!["claude", "codex"])] {
+            let home = home_with(&format!("first-{tag}"), &found);
+            let mut e = live(&home, true, now);
+            let snap = e.update(Input::default(), now);
+            let setup = snap.setup.expect("setup runs");
+            assert_eq!((setup.step, setup.number, setup.count, setup.aside), ("welcome", 1, 5, false), "{tag}");
+            assert!(snap.open, "the panel opens on it");
+            assert!(!snap.settings.onboarded);
+        }
+    }
+
+    #[test]
+    fn setup_never_runs_in_a_recording_a_picture_or_for_someone_already_set_up() {
+        let now = Instant::now();
+        let home = home_with("recording", &["claude"]);
+        let mut e = live(&home, false, now);
+        assert!(e.update(Input::default(), now).setup.is_none(), "a live engine nobody greeted");
+        let mut demo = Engine::with(false, home.clone(), Settings::default(), Store::default(), None, now);
+        demo.greet(now);
+        assert!(demo.update(Input::default(), now).setup.is_none(), "a picture");
+        let home = home_with("set-up", &["claude"]);
+        with_onboarded(&home);
+        let mut e = live(&home, true, now);
+        assert!(e.update(Input::default(), now).setup.is_none(), "onboarded");
+    }
+
+    #[test]
+    fn next_moves_through_the_five_steps_and_finishing_sets_onboarded_and_saves() {
+        let now = Instant::now();
+        let home = home_with("next", &[]);
+        let mut e = live(&home, true, now);
+        let mut seen = vec![step(&e.update(Input::default(), now)).unwrap()];
+        for _ in 0..4 {
+            let snap = act(&mut e, Act::SetupNext, now);
+            let s = snap.setup.as_ref().unwrap();
+            assert_eq!(s.number, seen.len() + 1);
+            seen.push(s.step);
+            assert!(!saved(&home).onboarded, "nothing saved while moving");
+        }
+        assert_eq!(seen, SETUP_STEPS.to_vec());
+        let snap = act(&mut e, Act::SetupNext, now);
+        assert!(snap.setup.is_none() && snap.settings.onboarded);
+        assert!(saved(&home).onboarded, "saved");
+        // Over, a launch no longer starts it.
+        let mut again = live(&home, true, now);
+        assert!(again.update(Input::default(), now).setup.is_none());
+    }
+
+    #[test]
+    fn back_returns_one_step_and_does_nothing_on_welcome() {
+        let now = Instant::now();
+        let home = home_with("back", &[]);
+        let mut e = live(&home, true, now);
+        assert_eq!(step(&act(&mut e, Act::SetupBack, now)), Some("welcome"));
+        act(&mut e, Act::SetupNext, now);
+        assert_eq!(step(&act(&mut e, Act::SetupBack, now)), Some("welcome"));
+        for _ in 0..4 {
+            act(&mut e, Act::SetupNext, now);
+        }
+        assert_eq!(step(&act(&mut e, Act::SetupBack, now)), Some("behaviour"));
+        assert!(!e.settings.onboarded);
+    }
+
+    #[test]
+    fn skip_ends_setup_from_any_step() {
+        let now = Instant::now();
+        for (at, name) in SETUP_STEPS.iter().enumerate() {
+            let home = home_with(&format!("skip-{at}"), &[]);
+            let mut e = live(&home, true, now);
+            for _ in 0..at {
+                act(&mut e, Act::SetupNext, now);
+            }
+            assert_eq!(step(&e.update(Input::default(), now)), Some(*name));
+            let snap = act(&mut e, Act::SetupSkip, now);
+            assert!(snap.setup.is_none() && snap.settings.onboarded, "skipped from {name}");
+            assert!(saved(&home).onboarded);
+        }
+    }
+
+    #[test]
+    fn moving_is_ignored_when_setup_is_not_running() {
+        let now = Instant::now();
+        let home = home_with("idle", &[]);
+        with_onboarded(&home);
+        for greet in [true, false] {
+            let mut e = live(&home, greet, now);
+            for a in [Act::SetupNext, Act::SetupBack, Act::SetupSkip] {
+                let snap = act(&mut e, a, now);
+                assert!(snap.setup.is_none());
+            }
+        }
+        // Not yet onboarded but not greeted: still nothing, and nothing is set.
+        let home = home_with("idle-new", &[]);
+        let mut e = live(&home, false, now);
+        for a in [Act::SetupNext, Act::SetupBack, Act::SetupSkip] {
+            let snap = act(&mut e, a, now);
+            assert!(snap.setup.is_none() && !snap.settings.onboarded);
+        }
+        assert!(!saved(&home).onboarded);
+    }
+
+    #[test]
+    fn setup_again_starts_at_welcome_opens_the_panel_and_leaves_onboarded() {
+        let now = Instant::now();
+        let home = home_with("again", &[]);
+        with_onboarded(&home);
+        let mut e = live(&home, true, now);
+        act(&mut e, Act::Toggle, now);
+        assert!(!e.open);
+        let snap = act(&mut e, Act::SetupAgain, now);
+        assert_eq!(step(&snap), Some("welcome"));
+        assert!(snap.open && snap.settings.onboarded);
+        act(&mut e, Act::SetupNext, now);
+        act(&mut e, Act::SetupNext, now);
+        // Asked for again partway: back to the start.
+        assert_eq!(step(&act(&mut e, Act::SetupAgain, now)), Some("welcome"));
+        for _ in 0..5 {
+            act(&mut e, Act::SetupNext, now);
+        }
+        assert!(e.setup.is_none() && e.settings.onboarded && saved(&home).onboarded);
+    }
+
+    #[test]
+    fn setup_again_does_nothing_where_setup_cannot_run() {
+        let now = Instant::now();
+        let mut demo = Engine::with(false, PathBuf::from("/nonexistent-code-alert-home"), Settings::default(), Store::default(), None, now);
+        let snap = act(&mut demo, Act::SetupAgain, now);
+        assert!(snap.setup.is_none() && !snap.open);
+        let home = home_with("again-recording", &[]);
+        let mut e = live(&home, false, now);
+        let snap = act(&mut e, Act::SetupAgain, now);
+        assert!(snap.setup.is_none() && !snap.open);
+    }
+
+    #[test]
+    fn connecting_during_setup_does_not_end_it_and_afterwards_sets_onboarded_as_before() {
+        let now = Instant::now();
+        let home = home_with("connect", &["claude", "codex"]);
+        let mut e = live(&home, true, now);
+        act(&mut e, Act::SetupNext, now);
+        let snap = act(&mut e, Act::Connect { id: "claude".into() }, now);
+        assert_eq!(step(&snap), Some("connect"));
+        assert!(!snap.settings.onboarded && !saved(&home).onboarded);
+        assert!(snap.settings.managed_agents.contains("claude"), "the connect itself happened");
+        let snap = act(&mut e, Act::ConnectAll, now);
+        assert_eq!(step(&snap), Some("connect"));
+        assert!(!snap.settings.onboarded && !saved(&home).onboarded);
+        assert!(snap.settings.managed_agents.contains("codex"));
+
+        // Setup not running: a connect from Settings sets onboarded, as it always has.
+        for a in [Act::Connect { id: "claude".into() }, Act::ConnectAll] {
+            let home = home_with("connect-later", &["claude"]);
+            let mut e = live(&home, false, now);
+            let snap = act(&mut e, a, now);
+            assert!(snap.settings.onboarded && saved(&home).onboarded);
+        }
+    }
+
+    #[test]
+    fn while_setup_runs_there_is_something_to_open_for_and_the_pill_says_set_up() {
+        let now = Instant::now();
+        let home = home_with("pill", &[]);
+        let mut e = live(&home, true, now);
+        e.screen = Screen { notch_w: 180.0, bar_h: 32.0 };
+        e.open = false;
+        e.settings.hide_when_idle = true;
+        let later = now + IDLE_HIDE + Duration::from_secs(5);
+        let snap = e.snapshot(later);
+        assert!(snap.has_content && !snap.hidden);
+        assert_eq!(snap.pill_w, 180.0 + PILL_SIDE * 2.0, "full width");
+        let pill = snap.pill.expect("a pill");
+        assert_eq!((pill.words.as_str(), pill.status.as_str(), pill.logo), ("Code Alert", "Set up", false));
+        assert!(pill.name.is_none() && pill.marks.is_empty());
+        assert!(snap.empty.is_none() || !snap.empty.unwrap().connect);
+        // With a session listed the pill is the session's.
+        real_session(&mut e.store, "s", later);
+        let pill = e.snapshot(later).pill.unwrap();
+        assert!(pill.name.is_some() && pill.status != "Set up");
+    }
+
+    #[test]
+    fn with_setup_over_and_nothing_running_the_panel_is_empty_and_the_pill_rests() {
+        let now = Instant::now();
+        let home = home_with("rest", &["claude"]);
+        let mut e = live(&home, true, now);
+        act(&mut e, Act::SetupSkip, now);
+        let snap = e.update(Input::default(), now);
+        assert_eq!(snap.empty, Some(Empty { connect: false, found: vec![agents::find("claude").unwrap().name.to_string()] }));
+        assert!(!snap.has_content);
+        let pill = snap.pill.unwrap();
+        assert!(pill.logo && pill.marks.len() == 1);
+    }
+
+    #[test]
+    fn the_old_offer_actions_are_no_longer_accepted() {
+        for t in ["set_up_agents", "skip_set_up"] {
+            assert!(serde_json::from_value::<Act>(json!({ "t": t })).is_err(), "{t}");
+        }
+        for t in ["setup_next", "setup_back", "setup_skip", "setup_again"] {
+            assert!(serde_json::from_value::<Act>(json!({ "t": t })).is_ok(), "{t}");
+        }
+    }
+
+    #[test]
+    fn after_a_quit_setup_starts_at_welcome_again() {
+        let now = Instant::now();
+        let home = home_with("quit", &[]);
+        let mut e = live(&home, true, now);
+        act(&mut e, Act::SetupNext, now);
+        act(&mut e, Act::SetupNext, now);
+        assert!(act(&mut e, Act::Quit, now).quit);
+        drop(e);
+        let mut e = live(&home, true, now);
+        assert_eq!(step(&e.update(Input::default(), now)), Some("welcome"));
+    }
+
+    #[test]
+    fn a_real_request_waiting_puts_setup_aside_without_changing_its_step() {
+        let now = Instant::now();
+        let home = home_with("aside", &[]);
+        let mut e = live(&home, true, now);
+        act(&mut e, Act::SetupNext, now);
+        let payload = json!({"session_id": "s", "tool_name": "Bash", "tool_input": {"command": "ls"}});
+        let env = Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx: Default::default(), wait: true };
+        e.store.apply(&env, 1, &Settings::default(), now);
+        let setup = e.snapshot(now).setup.unwrap();
+        assert_eq!((setup.step, setup.aside), ("connect", true));
     }
 }

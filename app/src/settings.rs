@@ -44,7 +44,7 @@ pub const SYSTEM_SOUNDS: &[&str] = &[
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    /// The first-run card was dismissed or agents were set up.
+    /// The guided setup was finished or skipped (Panel PN14.10), or an agent was connected outside it.
     pub onboarded: bool,
 
     // ---- Panel ----
