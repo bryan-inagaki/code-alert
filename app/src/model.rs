@@ -1015,6 +1015,33 @@ impl Store {
         self.sessions.retain(|s| !s.sample);
     }
 
+    /// Sets a sample session's state directly: its phase and the request on its card. No event from
+    /// an agent ever reaches a sample (AP3.3), so the setup tour moves its own session this way
+    /// (Panel PN14.7). Only a sample is ever changed; for a real session, or none, it does nothing
+    /// and says so.
+    pub fn drive_sample(&mut self, r: &SessionRef, phase: Phase, pending: Option<Pending>, now: Instant) -> bool {
+        if !r.sample {
+            return false;
+        }
+        let Some(s) = self.find_mut(r) else { return false };
+        let left = s.pending.take().map(|p| RequestRef::of(s, &p));
+        s.backlog.clear();
+        s.pending = pending.map(|mut p| {
+            p.since = now;
+            p.arrived = now;
+            p
+        });
+        s.verb.clear();
+        s.detail.clear();
+        s.set_phase(phase, now);
+        s.unread = phase == Phase::Done;
+        s.updated = now;
+        if let Some(r) = left {
+            self.card_left(r, now);
+        }
+        true
+    }
+
     /// Request `r` left its card at `now`.
     fn card_left(&mut self, r: RequestRef, now: Instant) {
         self.left.retain(|(_, t)| now.saturating_duration_since(*t) < STEADY);
@@ -2231,6 +2258,121 @@ pub fn demo_store_calm(now: Instant) -> Store {
         s.updated = t;
     }
     store
+}
+
+/// The key of the setup tour's sample session (Panel PN14.7). No other sample uses it.
+pub const TOUR_KEY: &str = "claude:setup-tour";
+/// Its name in the list.
+pub const TOUR_NAME: &str = "Sample task";
+
+/// The setup tour's session as it starts: a sample at work, named `Sample task`.
+pub fn tour_session(now: Instant) -> Session {
+    let mut store = tour_events(&[], now);
+    let mut s = store.sessions.pop().expect("the prompt adds the session");
+    s.title = TOUR_NAME.to_string();
+    s.sample = true;
+    s
+}
+
+/// The request the setup tour puts on its session's card: an approval for `npm test`, labelled
+/// with `conn`. A label only: a sample holds no connection, and nothing is sent for it.
+pub fn tour_request(conn: u64, now: Instant) -> Pending {
+    use serde_json::json;
+    let ask = json!({"session_id":"setup-tour","tool_name":"Bash","tool_input":{"command":"npm test","description":"Run the tests"},
+        "permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"npm test"}],"behavior":"allow","destination":"localSettings"}]});
+    let mut store = tour_events(&[("PermissionRequest", ask, conn)], now);
+    store.sessions.pop().and_then(|s| s.pending).expect("the request is on the card")
+}
+
+/// A store with the tour's session, built from the events an agent would send, then `more`.
+fn tour_events(more: &[(&str, Value, u64)], now: Instant) -> Store {
+    use serde_json::json;
+    let settings = Settings::default();
+    let mut store = Store::default();
+    let mut send = |event: &str, payload: Value, conn: u64| {
+        let env = Envelope { v: 1, source: "claude".into(), event: event.into(), payload, ctx: BridgeContext::default(), wait: event == "PermissionRequest" };
+        store.apply(&env, conn, &settings, now);
+    };
+    send("UserPromptSubmit", json!({"session_id":"setup-tour","prompt":TOUR_NAME}), 0);
+    for (event, payload, conn) in more {
+        send(event, payload.clone(), *conn);
+    }
+    store
+}
+
+#[cfg(test)]
+mod tour_tests {
+    use super::*;
+
+    fn tour_store(now: Instant) -> Store {
+        Store { sessions: vec![tour_session(now)], ..Default::default() }
+    }
+
+    fn tour_ref() -> SessionRef {
+        SessionRef { key: TOUR_KEY.into(), sample: true }
+    }
+
+    #[test]
+    fn the_tour_session_is_a_sample_at_work_named_sample_task() {
+        let now = Instant::now();
+        let s = tour_session(now);
+        assert!(s.sample);
+        assert_eq!((s.key.as_str(), s.display_title().as_str(), s.phase), (TOUR_KEY, TOUR_NAME, Phase::Thinking));
+        assert!(s.pending.is_none());
+    }
+
+    #[test]
+    fn the_tour_request_is_an_approval_for_npm_test_that_can_be_allowed_always() {
+        let now = Instant::now();
+        let p = tour_request(7, now);
+        assert_eq!((p.conn, p.ask, p.tool.as_str()), (7, Ask::Approval, "Bash"));
+        assert!(p.detail.contains("npm test"), "{}", p.detail);
+        assert!(p.can_always && p.suggestions.iter().any(|s| s.ticked));
+    }
+
+    #[test]
+    fn driving_the_tour_session_sets_its_state_and_answering_it_sends_nothing() {
+        let now = Instant::now();
+        for decision in [Decision::Allow, Decision::Deny(String::new()), Decision::AllowAlways, Decision::PassThrough] {
+            let mut st = tour_store(now);
+            assert!(st.drive_sample(&tour_ref(), Phase::NeedsApproval, Some(tour_request(3, now)), now));
+            let s = st.find(&tour_ref()).unwrap();
+            assert_eq!((s.phase, s.pending.as_ref().map(|p| p.conn)), (Phase::NeedsApproval, Some(3)));
+            let target = RequestRef { session: tour_ref(), conn: 3 };
+            assert!(st.decide(&target, decision.clone(), now).is_none(), "{decision:?} sends nothing");
+            assert!(st.find(&tour_ref()).unwrap().pending.is_none());
+        }
+        let mut st = tour_store(now);
+        st.drive_sample(&tour_ref(), Phase::NeedsApproval, Some(tour_request(3, now)), now);
+        assert!(st.remove(&tour_ref()).is_empty(), "removing it releases nothing");
+    }
+
+    #[test]
+    fn done_marks_it_unread_and_taking_the_request_off_clears_the_card() {
+        let now = Instant::now();
+        let mut st = tour_store(now);
+        st.drive_sample(&tour_ref(), Phase::NeedsApproval, Some(tour_request(3, now)), now);
+        let later = now + Duration::from_secs(5);
+        assert!(st.drive_sample(&tour_ref(), Phase::Done, None, later));
+        let s = st.find(&tour_ref()).unwrap();
+        assert!(s.pending.is_none() && s.phase == Phase::Done && s.unread);
+        assert_eq!(s.phase_since, later);
+        assert!(st.left.iter().any(|(r, _)| r.session == tour_ref() && r.conn == 3), "its card is known to have left");
+    }
+
+    #[test]
+    fn a_real_session_is_never_driven() {
+        let now = Instant::now();
+        let mut st = Store::default();
+        let env = Envelope { v: 1, source: "claude".into(), event: "UserPromptSubmit".into(), payload: serde_json::json!({"session_id":"setup-tour","prompt":"real"}), ctx: BridgeContext::default(), wait: false };
+        st.apply(&env, 0, &Settings::default(), now);
+        let real = SessionRef { key: TOUR_KEY.into(), sample: false };
+        assert!(!st.drive_sample(&real, Phase::Done, Some(tour_request(3, now)), now));
+        let s = st.find(&real).unwrap();
+        assert!(s.phase == Phase::Thinking && s.pending.is_none());
+        // Nor is a missing sample.
+        assert!(!st.drive_sample(&tour_ref(), Phase::Done, None, now));
+    }
 }
 
 #[cfg(test)]

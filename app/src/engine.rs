@@ -8,8 +8,8 @@
 use crate::agents::{self, Answers, AGENTS, NOT_YET};
 use crate::installer::{self, Status};
 use crate::model::{
-    count_subagents, demo_store, demo_store_asks, demo_store_busy, demo_store_calm, one_line, save_words, suggestion_words, Effect, OnScreen, Outcome, Pending, Phase,
-    Press, RequestRef, Session, SessionRef, Store, SuggestionKind,
+    count_subagents, demo_store, demo_store_asks, demo_store_busy, demo_store_calm, one_line, save_words, suggestion_words, tour_request, tour_session, Effect,
+    OnScreen, Outcome, Pending, Phase, Press, RequestRef, Session, SessionRef, Store, SuggestionKind, TOUR_KEY,
 };
 use crate::normalize::Ask;
 use crate::palette::{CORAL, DIM, DONE, FAINT, NEED, TEXT, TINTS, WORK};
@@ -64,6 +64,59 @@ pub const NO_NOTCH_GAP: f32 = 10.0;
 
 /// The steps of the guided setup, in order (Panel PN14.2).
 pub const SETUP_STEPS: [&str; 5] = ["welcome", "connect", "sounds", "behaviour", "tour"];
+
+/// Where the tour is in `SETUP_STEPS`.
+const TOUR_STEP: usize = SETUP_STEPS.len() - 1;
+
+/// The parts of the setup tour, in order (PN14.7).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TourPart {
+    Working,
+    Asks,
+    Done,
+    End,
+}
+
+impl TourPart {
+    fn name(self) -> &'static str {
+        match self {
+            TourPart::Working => "working",
+            TourPart::Asks => "asks",
+            TourPart::Done => "done",
+            TourPart::End => "end",
+        }
+    }
+
+    fn caption(self) -> &'static str {
+        match self {
+            TourPart::Working => "This is an agent at work. Its wave moves while it works.",
+            TourPart::Asks => "Amber means it needs you. Answer here, without leaving your work.",
+            TourPart::Done => "Finished work is marked until you have seen it.",
+            TourPart::End => "A click on a session takes you to its terminal. Start an agent and it will appear here.",
+        }
+    }
+
+    /// How long the part lasts at most, in time that counts; `end` lasts.
+    fn lasts(self) -> Option<Duration> {
+        match self {
+            TourPart::Working | TourPart::Done => Some(Duration::from_secs(4)),
+            TourPart::Asks => Some(Duration::from_secs(20)),
+            TourPart::End => None,
+        }
+    }
+}
+
+/// The setup tour while its step is shown.
+#[derive(Clone, Copy, Debug)]
+struct Tour {
+    part: TourPart,
+    /// Time that counted in this part so far.
+    spent: Duration,
+    /// Since when time has been counting, while the panel is open and setup not aside.
+    clock: Option<Instant>,
+    /// The label of the request it put on its card, so an answer to it can be told apart.
+    conn: u64,
+}
 
 type Rgb = [u8; 3];
 
@@ -400,6 +453,11 @@ pub struct SetupView {
     pub expand_for_attention: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expand_when_done: Option<bool>,
+    /// `tour`: the part the tour is at, and its caption (PN14.7).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub caption: Option<&'static str>,
 }
 
 /// One moment on the `sounds` step.
@@ -568,6 +626,10 @@ pub struct Engine {
     greeted: bool,
     /// The setup step, as a place in `SETUP_STEPS`, while setup runs. Kept in memory only.
     setup: Option<usize>,
+    /// The tour, while its step is shown.
+    tour: Option<Tour>,
+    /// Labels handed to the tour's requests so far.
+    tour_asked: u64,
 }
 
 fn remaining(until: Instant, now: Instant) -> Duration {
@@ -680,6 +742,8 @@ impl Engine {
             update: None,
             greeted: false,
             setup: None,
+            tour: None,
+            tour_asked: 0,
         }
     }
 
@@ -783,23 +847,35 @@ impl Engine {
         self.setup.is_some()
     }
 
-    fn setup_next(&mut self) {
+    /// Moves setup to step `to`, or ends it. Entering the tour starts it; leaving it removes its session.
+    fn set_step(&mut self, to: Option<usize>, now: Instant) {
+        let (was, is) = (self.setup == Some(TOUR_STEP), to == Some(TOUR_STEP));
+        self.setup = to;
+        if was && !is {
+            self.end_tour(now);
+        }
+        if is && !was {
+            self.start_tour(now);
+        }
+    }
+
+    fn setup_next(&mut self, now: Instant) {
         match self.setup {
-            Some(at) if at + 1 < SETUP_STEPS.len() => self.setup = Some(at + 1),
-            Some(_) => self.finish_setup(),
+            Some(at) if at + 1 < SETUP_STEPS.len() => self.set_step(Some(at + 1), now),
+            Some(_) => self.finish_setup(now),
             None => {}
         }
     }
 
-    fn setup_back(&mut self) {
+    fn setup_back(&mut self, now: Instant) {
         if let Some(at) = self.setup {
-            self.setup = Some(at.saturating_sub(1));
+            self.set_step(Some(at.saturating_sub(1)), now);
         }
     }
 
-    fn setup_skip(&mut self) {
+    fn setup_skip(&mut self, now: Instant) {
         if self.setup_running() {
-            self.finish_setup();
+            self.finish_setup(now);
         }
     }
 
@@ -808,7 +884,7 @@ impl Engine {
         if !self.setup_can_run() {
             return;
         }
-        self.setup = Some(0);
+        self.set_step(Some(0), now);
         self.open = true;
         self.opened = Opened::Manual;
         self.pin_until = Some(now + MANUAL_HOLD);
@@ -816,16 +892,102 @@ impl Engine {
     }
 
     /// Finishing or skipping: the person is set up, and a launch no longer starts setup.
-    fn finish_setup(&mut self) {
-        self.setup = None;
+    fn finish_setup(&mut self, now: Instant) {
+        self.set_step(None, now);
         self.settings.onboarded = true;
         self.save_settings();
+    }
+
+    /// A request from a session that is not a sample waits on a card: setup steps aside (PN14.8).
+    fn aside(&self) -> bool {
+        self.store.sessions.iter().any(|s| !s.sample && s.pending.is_some())
+    }
+
+    // ------------------------------------------------------------------
+    // The tour (PN14.7)
+    // ------------------------------------------------------------------
+
+    fn tour_ref() -> SessionRef {
+        SessionRef { key: TOUR_KEY.to_string(), sample: true }
+    }
+
+    /// Adds the tour's session in place of any other samples, at work.
+    fn start_tour(&mut self, now: Instant) {
+        self.store.clear_samples();
+        self.store.sessions.push(tour_session(now));
+        self.tour = Some(Tour { part: TourPart::Working, spent: Duration::ZERO, clock: None, conn: 0 });
+    }
+
+    /// Removes the tour's session. It is a sample, so nothing is sent for it.
+    fn end_tour(&mut self, now: Instant) {
+        if self.tour.take().is_some() {
+            let released = self.store.remove_at(&Self::tour_ref(), now);
+            debug_assert!(released.is_empty(), "a sample holds no connection");
+        }
+    }
+
+    /// Moves the tour into `part`: sets its session's state and asks for the part's sound.
+    fn enter_tour_part(&mut self, tour: &mut Tour, part: TourPart, now: Instant) {
+        tour.part = part;
+        tour.spent = Duration::ZERO;
+        let me = Self::tour_ref();
+        match part {
+            TourPart::Working => {
+                self.store.drive_sample(&me, Phase::Thinking, None, now);
+            }
+            TourPart::Asks => {
+                self.tour_asked += 1;
+                tour.conn = self.tour_asked;
+                self.store.drive_sample(&me, Phase::NeedsApproval, Some(tour_request(tour.conn, now)), now);
+                self.sound("needs_you");
+            }
+            TourPart::Done => {
+                self.store.drive_sample(&me, Phase::Done, None, now);
+                self.sound("finished");
+            }
+            TourPart::End => {}
+        }
+    }
+
+    /// Moves the tour on: counts the time that passed while it counts, takes in an answer to its
+    /// card, steps back for a real request, and ends each timed part when its time is up.
+    fn tick_tour(&mut self, now: Instant) {
+        let Some(mut tour) = self.tour else { return };
+        if let Some(since) = tour.clock.take() {
+            tour.spent += now.saturating_duration_since(since);
+        }
+        let session = self.store.find(&Self::tour_ref());
+        let present = session.is_some();
+        let asking = session.and_then(|s| s.pending.as_ref()).is_some_and(|p| p.conn == tour.conn);
+        let aside = self.aside();
+        if !present {
+            // Gone some other way ("Show samples", "Clear samples", its row removed).
+            tour.part = TourPart::End;
+        } else if tour.part == TourPart::Asks && !asking {
+            // Its card was answered or passed to the terminal.
+            self.enter_tour_part(&mut tour, TourPart::Done, now);
+        } else if tour.part == TourPart::Asks && aside {
+            // Only real requests are on cards while setup is aside: back to the start, quietly.
+            self.enter_tour_part(&mut tour, TourPart::Working, now);
+        }
+        if present && tour.part.lasts().is_some_and(|l| tour.spent >= l) {
+            // Out of time. At `asks` the engine takes the request off the card itself.
+            let next = match tour.part {
+                TourPart::Working => TourPart::Asks,
+                TourPart::Asks => TourPart::Done,
+                TourPart::Done | TourPart::End => TourPart::End,
+            };
+            self.enter_tour_part(&mut tour, next, now);
+        }
+        let counts = present && self.open && !aside && tour.part.lasts().is_some();
+        tour.clock = counts.then_some(now);
+        self.tour = Some(tour);
     }
 
     fn setup_view(&self) -> Option<SetupView> {
         let at = self.setup?;
         // Only a real request steps setup aside; the tour's own sample does not.
-        let aside = self.store.sessions.iter().any(|s| !s.sample && s.pending.is_some());
+        let aside = self.aside();
         let step = SETUP_STEPS[at];
         let mut view = SetupView {
             step,
@@ -839,6 +1001,8 @@ impl Engine {
             volume: None,
             expand_for_attention: None,
             expand_when_done: None,
+            part: None,
+            caption: None,
         };
         match step {
             "connect" => {
@@ -866,6 +1030,11 @@ impl Engine {
             "behaviour" => {
                 view.expand_for_attention = Some(self.settings.expand_for_attention);
                 view.expand_when_done = Some(self.settings.expand_when_done);
+            }
+            "tour" => {
+                let part = self.tour.map(|t| t.part).unwrap_or(TourPart::End);
+                view.part = Some(part.name());
+                view.caption = Some(part.caption());
             }
             _ => {}
         }
@@ -1102,9 +1271,9 @@ impl Engine {
                 self.settings.sounds_on = !self.settings.sounds_on;
                 self.save_settings();
             }
-            Act::SetupNext => self.setup_next(),
-            Act::SetupBack => self.setup_back(),
-            Act::SetupSkip => self.setup_skip(),
+            Act::SetupNext => self.setup_next(now),
+            Act::SetupBack => self.setup_back(now),
+            Act::SetupSkip => self.setup_skip(now),
             Act::SetupAgain => self.setup_again(now),
             Act::Toggle => self.toggle(now),
             Act::Escape => {
@@ -1192,7 +1361,8 @@ impl Engine {
             if self.settings.reminder_minutes > 0 {
                 let limit = Duration::from_secs(self.settings.reminder_minutes as u64 * 60);
                 let mut remind = false;
-                for s in &mut self.store.sessions {
+                // The tour's request is never reminded of (PN10.4).
+                for s in self.store.sessions.iter_mut().filter(|s| !(s.sample && s.key == TOUR_KEY)) {
                     if let Some(p) = s.pending.as_mut() {
                         if !p.reminded && now.saturating_duration_since(p.since) >= limit {
                             p.reminded = true;
@@ -1329,6 +1499,8 @@ impl Engine {
         self.still = input.still;
         let was_open = self.open;
         self.pump(now);
+        // The tour's time up to now counted as things stood before this call.
+        self.tick_tour(now);
         // The cards are judged by where the person saw them when they clicked.
         self.report(input.on_screen, now);
         for a in input.actions {
@@ -1336,6 +1508,8 @@ impl Engine {
         }
         self.housekeeping(now);
         self.follow_pointer(input.pointer_in, input.typing, now);
+        // An answer moves the tour on at once, and whether its time counts from here may have changed.
+        self.tick_tour(now);
         // A panel the person opened, or put the pointer in, has been looked at. One that opened by
         // itself and closed again has not: nobody may have been there.
         if self.open && (input.pointer_in || matches!(self.opened, Opened::Hover | Opened::Manual)) {
@@ -1377,6 +1551,12 @@ impl Engine {
         }
         if let Some((_, t)) = &self.flash {
             at(remaining(*t + FLASH, now));
+        }
+        // The end of the tour's timed part, while its time counts.
+        if let Some(tour) = self.tour {
+            if let (Some(since), Some(lasts)) = (tour.clock, tour.part.lasts()) {
+                at(remaining(since + lasts.saturating_sub(tour.spent), now));
+            }
         }
         if self.live {
             at(remaining(self.last_hook_check.unwrap_or(now) + HOOK_CHECK, now));
@@ -2990,5 +3170,371 @@ mod setup_tests {
         let setup = act(&mut e, Act::SetSettings { settings: Box::new(s) }, now).setup.unwrap();
         assert_eq!((setup.expand_for_attention, setup.expand_when_done), (Some(!a), Some(!d)));
         assert!(saved(&home).expand_for_attention == !a && saved(&home).expand_when_done == !d);
+    }
+
+    // ------------------------------------------------------------------
+    // The tour (PN14.7, PN14.8)
+    // ------------------------------------------------------------------
+
+    const WORKING: &str = "This is an agent at work. Its wave moves while it works.";
+    const ASKS: &str = "Amber means it needs you. Answer here, without leaving your work.";
+    const DONE_CAPTION: &str = "Finished work is marked until you have seen it.";
+    const END: &str = "A click on a session takes you to its terminal. Start an agent and it will appear here.";
+
+    fn tour_id() -> SesId {
+        SesId { key: crate::model::TOUR_KEY.into(), sample: true }
+    }
+
+    /// A first launch moved on to the tour, with the panel open.
+    fn at_tour(tag: &str, now: Instant) -> (PathBuf, Engine) {
+        let home = home_with(tag, &[]);
+        let mut e = live(&home, true, now);
+        go_to(&mut e, "tour", now);
+        (home, e)
+    }
+
+    fn look(e: &mut Engine, now: Instant, pointer_in: bool) -> Snapshot {
+        e.update(Input { pointer_in, ..Default::default() }, now)
+    }
+
+    /// `secs` seconds pass, the front end asking each second, with the pointer in the panel or not.
+    /// Gives back the last snapshot and every sound asked for on the way.
+    fn wait(e: &mut Engine, now: &mut Instant, secs: u64, pointer_in: bool) -> (Snapshot, Vec<PlaySound>) {
+        let mut heard = vec![];
+        let mut snap = look(e, *now, pointer_in);
+        heard.append(&mut snap.sounds);
+        for _ in 0..secs {
+            *now += Duration::from_secs(1);
+            snap = look(e, *now, pointer_in);
+            heard.append(&mut snap.sounds);
+        }
+        (snap, heard)
+    }
+
+    fn part(snap: &Snapshot) -> (Option<&'static str>, Option<&'static str>) {
+        snap.setup.as_ref().map(|s| (s.part, s.caption)).unwrap_or((None, None))
+    }
+
+    fn tour_card(snap: &Snapshot) -> Option<&Card> {
+        snap.sessions.iter().find(|c| c.id == tour_id())
+    }
+
+    fn tour_phase(e: &Engine) -> Option<Phase> {
+        e.store.find(&tour_id().to_ref()).map(|s| s.phase)
+    }
+
+    /// How many of `sounds` are the one set for `moment`.
+    fn heard(e: &Engine, sounds: &[PlaySound], moment: &str) -> usize {
+        let file = sound_file(&e.settings.sounds[moment]).unwrap().display().to_string();
+        sounds.iter().filter(|s| s.path == file).count()
+    }
+
+    fn real_ask(e: &mut Engine, session: &str, conn: u64, now: Instant) -> ReqId {
+        let payload = json!({"session_id": session, "tool_name": "Bash", "tool_input": {"command": "ls"}});
+        let env = Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx: Default::default(), wait: true };
+        e.store.apply(&env, conn, &Settings::default(), now);
+        ReqId { key: format!("claude:{session}"), sample: false, conn }
+    }
+
+    fn change(e: &mut Engine, now: Instant, f: impl FnOnce(&mut Settings)) {
+        let mut s = e.settings.clone();
+        f(&mut s);
+        act(e, Act::SetSettings { settings: Box::new(s) }, now);
+    }
+
+    #[test]
+    fn entering_the_tour_adds_one_sample_task_removes_other_samples_and_starts_working() {
+        let now = Instant::now();
+        let home = home_with("tour-enter", &[]);
+        let mut e = live(&home, true, now);
+        real_session(&mut e.store, "mine", now);
+        act(&mut e, Act::ShowSamples, now);
+        assert!(e.store.sessions.iter().filter(|s| s.sample).count() > 1);
+        let snap = go_to(&mut e, "tour", now);
+        let samples: Vec<&Card> = snap.sessions.iter().filter(|c| c.id.sample).collect();
+        assert_eq!(samples.len(), 1);
+        assert_eq!((samples[0].id.clone(), samples[0].name.as_str()), (tour_id(), "Sample task"));
+        assert!(samples[0].tags.iter().any(|t| t.text == "Sample"));
+        assert!(snap.sessions.iter().any(|c| !c.id.sample), "a real session stays");
+        assert_eq!(part(&snap), (Some("working"), Some(WORKING)));
+        assert_eq!(tour_phase(&e), Some(Phase::Thinking));
+        // Only the tour carries a part.
+        assert_eq!(part(&act(&mut e, Act::SetupBack, now)), (None, None));
+    }
+
+    #[test]
+    fn with_the_panel_open_the_tour_goes_through_its_parts_with_captions_and_sounds() {
+        let mut now = Instant::now();
+        let (_, mut e) = at_tour("tour-parts", now);
+        let (snap, sounds) = wait(&mut e, &mut now, 3, true);
+        assert_eq!(part(&snap).0, Some("working"));
+        assert!(sounds.is_empty());
+        let (snap, sounds) = wait(&mut e, &mut now, 1, true);
+        assert_eq!(part(&snap), (Some("asks"), Some(ASKS)));
+        assert_eq!(heard(&e, &sounds, "needs_you"), 1);
+        let card = tour_card(&snap).unwrap();
+        let pending = card.pending.as_ref().expect("a request on its card");
+        assert_eq!(pending.ask, "approval");
+        assert!(pending.detail.contains("npm test"));
+        assert!(card.needs);
+        // Nobody answers: 20 seconds of open time later the engine takes it off the card itself.
+        let (snap, sounds) = wait(&mut e, &mut now, 19, true);
+        assert_eq!(part(&snap).0, Some("asks"));
+        assert!(sounds.is_empty(), "no second needs_you");
+        let (snap, sounds) = wait(&mut e, &mut now, 1, true);
+        assert_eq!(part(&snap), (Some("done"), Some(DONE_CAPTION)));
+        assert!(tour_card(&snap).unwrap().pending.is_none());
+        assert_eq!(heard(&e, &sounds, "finished"), 1);
+        assert_eq!(tour_phase(&e), Some(Phase::Done));
+        let (snap, _) = wait(&mut e, &mut now, 3, true);
+        assert_eq!(part(&snap).0, Some("done"));
+        let (snap, sounds) = wait(&mut e, &mut now, 1, true);
+        assert_eq!(part(&snap), (Some("end"), Some(END)));
+        assert!(sounds.is_empty());
+        assert_eq!(tour_phase(&e), Some(Phase::Done), "still listed as finished");
+        let (snap, sounds) = wait(&mut e, &mut now, 60, true);
+        assert_eq!(part(&snap).0, Some("end"));
+        assert!(tour_card(&snap).is_some() && sounds.is_empty());
+        assert_eq!(step(&snap), Some("tour"));
+    }
+
+    #[test]
+    fn each_answer_on_its_card_moves_the_tour_to_done_at_once_with_the_finished_sound() {
+        let answers: [fn(ReqId, usize) -> Act; 4] = [
+            |req, _| Act::Allow { req },
+            |req, _| Act::Deny { req, note: "not now".into() },
+            |req, n| Act::AllowAlways { req, ticks: vec![true; n] },
+            |req, _| Act::PassThrough { req },
+        ];
+        for (i, answer) in answers.iter().enumerate() {
+            let mut now = Instant::now();
+            let (_, mut e) = at_tour(&format!("tour-answer-{i}"), now);
+            let (snap, _) = wait(&mut e, &mut now, 4, true);
+            let pending = tour_card(&snap).unwrap().pending.clone().unwrap();
+            let seen = || vec![Seen { req: pending.req.clone(), x: 0.0, y: 0.0, readable: true }];
+            e.update(Input { pointer_in: true, on_screen: seen(), ..Default::default() }, now);
+            now += Duration::from_secs(1);
+            let a = answer(pending.req.clone(), pending.suggestions.len());
+            let snap = e.update(Input { pointer_in: true, on_screen: seen(), actions: vec![a], ..Default::default() }, now);
+            assert_eq!(part(&snap).0, Some("done"), "answer {i}");
+            assert_eq!(heard(&e, &snap.sounds, "finished"), 1, "answer {i}");
+            assert_eq!(tour_phase(&e), Some(Phase::Done), "answer {i}");
+            assert!(e.store.find(&tour_id().to_ref()).unwrap().pending.is_none());
+        }
+    }
+
+    #[test]
+    fn no_time_passes_for_the_tour_while_the_panel_is_closed() {
+        let mut now = Instant::now();
+        let (_, mut e) = at_tour("tour-closed", now);
+        assert!(!act(&mut e, Act::Toggle, now).open);
+        let (snap, _) = wait(&mut e, &mut now, 30, false);
+        assert!(!snap.open);
+        assert_eq!(part(&snap).0, Some("working"));
+        assert_eq!(part(&act(&mut e, Act::Toggle, now)).0, Some("working"));
+        let (snap, _) = wait(&mut e, &mut now, 3, true);
+        assert_eq!(part(&snap).0, Some("working"), "the 30 seconds closed did not count");
+        let (snap, _) = wait(&mut e, &mut now, 1, true);
+        assert_eq!(part(&snap).0, Some("asks"));
+        act(&mut e, Act::Toggle, now);
+        let (snap, sounds) = wait(&mut e, &mut now, 60, false);
+        assert!(!snap.open && sounds.is_empty());
+        assert_eq!(part(&snap).0, Some("asks"));
+        let snap = act(&mut e, Act::Toggle, now);
+        assert_eq!(part(&snap).0, Some("asks"));
+        assert!(tour_card(&snap).unwrap().pending.is_some());
+    }
+
+    #[test]
+    fn next_wake_covers_the_end_of_each_timed_part() {
+        let mut now = Instant::now();
+        let (_, mut e) = at_tour("tour-wake", now);
+        wait(&mut e, &mut now, 3, true);
+        let snap = look(&mut e, now + Duration::from_millis(500), true);
+        assert_eq!(part(&snap).0, Some("working"));
+        assert!(snap.next_wake_ms.unwrap() <= 500, "{:?}", snap.next_wake_ms);
+        now += Duration::from_secs(1);
+        let (snap, _) = wait(&mut e, &mut now, 19, true);
+        assert_eq!(part(&snap).0, Some("asks"));
+        let snap = look(&mut e, now + Duration::from_millis(700), true);
+        assert!(snap.next_wake_ms.unwrap() <= 300, "{:?}", snap.next_wake_ms);
+        now += Duration::from_secs(1);
+        let (snap, _) = wait(&mut e, &mut now, 3, true);
+        assert_eq!(part(&snap).0, Some("done"));
+        let snap = look(&mut e, now + Duration::from_millis(800), true);
+        assert!(snap.next_wake_ms.unwrap() <= 200, "{:?}", snap.next_wake_ms);
+    }
+
+    #[test]
+    fn with_sounds_off_or_in_quiet_hours_the_tour_asks_for_no_sound() {
+        let quiet_now = |s: &mut Settings| {
+            let m = crate::sound::minute_of_day();
+            s.quiet_hours = true;
+            s.quiet_from = (m + 1440 - 1) % 1440;
+            s.quiet_until = (m + 3) % 1440;
+        };
+        let off = |s: &mut Settings| s.sounds_on = false;
+        for (i, f) in [&off as &dyn Fn(&mut Settings), &quiet_now].iter().enumerate() {
+            let mut now = Instant::now();
+            let home = home_with(&format!("tour-silent-{i}"), &[]);
+            let mut e = live(&home, true, now);
+            change(&mut e, now, f);
+            go_to(&mut e, "tour", now);
+            let (snap, sounds) = wait(&mut e, &mut now, 30, true);
+            assert_eq!(part(&snap).0, Some("end"));
+            assert!(sounds.is_empty(), "{i}");
+        }
+    }
+
+    #[test]
+    fn the_tours_request_is_never_reminded_of_while_a_real_one_is() {
+        let mut now = Instant::now();
+        let (_, mut e) = at_tour("tour-remind", now);
+        change(&mut e, now, |s| {
+            s.reminder_minutes = 1;
+            s.sounds.insert("reminder".into(), "Wave".into());
+        });
+        let (snap, _) = wait(&mut e, &mut now, 4, true);
+        assert_eq!(part(&snap).0, Some("asks"));
+        act(&mut e, Act::Toggle, now);
+        let (snap, sounds) = wait(&mut e, &mut now, 90, false);
+        assert_eq!(part(&snap).0, Some("asks"));
+        assert_eq!(heard(&e, &sounds, "reminder"), 0);
+        real_ask(&mut e, "r", 9, now);
+        let (_, sounds) = wait(&mut e, &mut now, 70, false);
+        assert_eq!(heard(&e, &sounds, "reminder"), 1, "a real request still gets one");
+    }
+
+    #[test]
+    fn a_real_request_at_any_step_puts_setup_aside_and_its_answer_brings_it_back() {
+        for name in SETUP_STEPS {
+            let now = Instant::now();
+            let home = home_with(&format!("tour-aside-{name}"), &[]);
+            let mut e = live(&home, true, now);
+            go_to(&mut e, name, now);
+            let req = real_ask(&mut e, "r", 4, now);
+            let setup = look(&mut e, now, true).setup.unwrap();
+            assert_eq!((setup.step, setup.aside), (name, true));
+            let setup = act(&mut e, Act::Deny { req, note: String::new() }, now).setup.unwrap();
+            assert_eq!((setup.step, setup.aside), (name, false));
+        }
+    }
+
+    #[test]
+    fn a_real_request_during_asks_sends_the_tour_back_to_working_and_alone_takes_the_shortcuts() {
+        let mut now = Instant::now();
+        let (_, mut e) = at_tour("tour-aside-asks", now);
+        let (snap, _) = wait(&mut e, &mut now, 4, true);
+        let tour_req = tour_card(&snap).unwrap().pending.clone().unwrap().req;
+        let real = real_ask(&mut e, "r", 4, now);
+        let snap = look(&mut e, now, true);
+        assert!(snap.setup.as_ref().unwrap().aside);
+        assert_eq!(part(&snap).0, Some("working"));
+        assert!(snap.sounds.is_empty(), "no sound");
+        let waiting: Vec<&SesId> = snap.sessions.iter().filter(|c| c.pending.is_some()).map(|c| &c.id).collect();
+        assert_eq!(waiting, [&SesId { key: real.key.clone(), sample: false }]);
+        // No time passes for the tour while aside.
+        let (snap, sounds) = wait(&mut e, &mut now, 30, true);
+        assert_eq!(part(&snap).0, Some("working"));
+        assert!(sounds.is_empty());
+        // The front end reports what it last drew, the tour's old card too: only the real one is a target.
+        let seen = || vec![Seen { req: tour_req.clone(), x: 0.0, y: 0.0, readable: true }, Seen { req: real.clone(), x: 0.0, y: 100.0, readable: true }];
+        e.update(Input { pointer_in: true, on_screen: seen(), ..Default::default() }, now);
+        now += Duration::from_secs(1);
+        let hotkey = Act::Hotkey { id: "allow".into() };
+        let snap = e.update(Input { pointer_in: true, on_screen: seen(), actions: vec![hotkey], ..Default::default() }, now);
+        assert!(snap.sessions.iter().all(|c| c.pending.is_none()), "the real request was the one allowed");
+        assert!(!snap.setup.as_ref().unwrap().aside);
+        assert_eq!(part(&snap).0, Some("working"));
+        // Aside over: working runs its 4 seconds, then asks follows.
+        let (snap, _) = wait(&mut e, &mut now, 3, true);
+        assert_eq!(part(&snap).0, Some("working"));
+        // The same moment twice within 900 ms is one sound (PN10.3), counted on the wall clock; this
+        // test's 35 seconds took a few milliseconds of it.
+        e.sounds = Sounds::new(true);
+        let (snap, sounds) = wait(&mut e, &mut now, 1, true);
+        assert_eq!(part(&snap).0, Some("asks"));
+        assert_eq!(heard(&e, &sounds, "needs_you"), 1);
+    }
+
+    #[test]
+    fn a_real_request_during_working_stops_its_clock_until_answered() {
+        let mut now = Instant::now();
+        let (_, mut e) = at_tour("tour-aside-working", now);
+        wait(&mut e, &mut now, 2, true);
+        let real = real_ask(&mut e, "r", 4, now);
+        let (snap, _) = wait(&mut e, &mut now, 30, true);
+        assert_eq!(part(&snap).0, Some("working"));
+        act(&mut e, Act::Deny { req: real, note: String::new() }, now);
+        let (snap, _) = wait(&mut e, &mut now, 1, true);
+        assert_eq!(part(&snap).0, Some("working"));
+        let (snap, _) = wait(&mut e, &mut now, 1, true);
+        assert_eq!(part(&snap).0, Some("asks"));
+    }
+
+    #[test]
+    fn when_the_tours_session_goes_some_other_way_the_tour_shows_end_with_no_session() {
+        let gone: [fn() -> Act; 3] = [|| Act::ShowSamples, || Act::ClearSamples, || Act::Remove { ses: tour_id() }];
+        for (i, how) in gone.iter().enumerate() {
+            for asking in [false, true] {
+                let mut now = Instant::now();
+                let (_, mut e) = at_tour(&format!("tour-gone-{i}-{asking}"), now);
+                if asking {
+                    wait(&mut e, &mut now, 4, true);
+                }
+                let snap = act(&mut e, how(), now);
+                assert_eq!(part(&snap), (Some("end"), Some(END)), "{i}");
+                assert!(tour_card(&snap).is_none());
+                let (snap, sounds) = wait(&mut e, &mut now, 30, true);
+                assert_eq!(part(&snap).0, Some("end"));
+                assert!(tour_card(&snap).is_none() && sounds.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn leaving_the_tour_or_ending_setup_removes_its_session() {
+        let now = Instant::now();
+        let leave: [(Act, Option<&str>); 4] =
+            [(Act::SetupBack, Some("behaviour")), (Act::SetupSkip, None), (Act::SetupNext, None), (Act::SetupAgain, Some("welcome"))];
+        for (i, (a, to)) in leave.into_iter().enumerate() {
+            let (_, mut e) = at_tour(&format!("tour-leave-{i}"), now);
+            let snap = act(&mut e, a, now);
+            assert_eq!(step(&snap), to);
+            assert!(tour_card(&snap).is_none() && e.store.sessions.is_empty(), "{i}");
+        }
+        // Coming back starts it again.
+        let mut now = now;
+        let (_, mut e) = at_tour("tour-again", now);
+        wait(&mut e, &mut now, 10, true);
+        act(&mut e, Act::SetupBack, now);
+        let snap = act(&mut e, Act::SetupNext, now);
+        assert_eq!(part(&snap).0, Some("working"));
+        assert_eq!(e.store.sessions.len(), 1);
+    }
+
+    #[test]
+    fn no_real_session_changes_at_any_point_of_the_tour() {
+        let mut now = Instant::now();
+        let home = home_with("tour-real", &[]);
+        let mut e = live(&home, true, now);
+        // One with the tour's own key, and one that has finished.
+        real_session(&mut e.store, "setup-tour", now);
+        real_session(&mut e.store, "other", now);
+        let state = |e: &Engine| -> Vec<(String, Phase, bool, bool, Instant, Instant, String)> {
+            e.store.sessions.iter().filter(|s| !s.sample).map(|s| (s.key.clone(), s.phase, s.pending.is_some(), s.unread, s.updated, s.phase_since, s.title.clone())).collect()
+        };
+        let before = state(&e);
+        go_to(&mut e, "tour", now);
+        let (snap, _) = wait(&mut e, &mut now, 4, true);
+        assert_eq!(part(&snap).0, Some("asks"));
+        assert_eq!(state(&e), before);
+        let req = tour_card(&snap).unwrap().pending.clone().unwrap().req;
+        act(&mut e, Act::Deny { req, note: String::new() }, now);
+        let (snap, _) = wait(&mut e, &mut now, 10, true);
+        assert_eq!(part(&snap).0, Some("end"));
+        assert_eq!(state(&e), before);
+        act(&mut e, Act::SetupNext, now);
+        assert_eq!(state(&e), before);
     }
 }

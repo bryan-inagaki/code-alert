@@ -10,7 +10,7 @@ pub struct Sounds {
     pub live: bool,
 }
 
-fn minute_of_day() -> u32 {
+pub(crate) fn minute_of_day() -> u32 {
     // Local time without pulling in a date library.
     unsafe {
         let t = libc::time(std::ptr::null_mut());
