@@ -176,20 +176,20 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
 
   The engine drives the tour's session itself: no event from an agent ever reaches a sample (AP3.3), so each part sets the session's state directly, and `asks` puts a request on its card as a sample has one. Entering `asks` asks for the `needs_you` sound and entering `done` for the `finished` sound, each chosen under Settings ST4.1 as for any moment. `asks` ends when the card is answered or passed to the terminal (allow, deny, allow always, pass through), or after 20 seconds, when the engine takes the request off the card itself; either way the next part is `done`. Nothing is sent to any agent (AP3.2). All three times, the 20 seconds of `asks` included, count only while the panel is open and setup is not aside (PN14.8, PN14.11); closed or aside, no time passes for the tour. An answer to its card moves the tour to `done` at once, with its sound; while aside it has no card to answer (PN14.8). No reminder (PN10.4) is ever played for the tour's request. `next_wake_ms` covers the end of each timed part (PN1.5 gains this wait). When the tour's session is gone for any other reason ("Show samples", "Clear samples", removing its row), the tour shows `end` with no session. The session is removed when the step is left or setup finishes. A real session is never changed by the tour.
 - **PN14.8 Stepping aside.** While any session that is not a sample has a request waiting on a card, `aside` is true: the front end shows one line for setup above the list, and the cards. It is false again when no such request waits. The step does not change. A tour at `asks` when aside begins goes back to the start of `working`, with its request taken off its card and no sound, so that only real requests are on cards, and take the answer shortcuts, while setup is aside; when aside ends, `working` runs its 4 seconds and `asks` follows as before.
-- **PN14.9 Again.** `setup_again` starts setup at `welcome` whatever `onboarded` says and opens the panel, which then stays open as PN14.11 says. It does not change `onboarded`. It is ignored in an engine where setup cannot run (PN14.1).
+- **PN14.9 Again.** `setup_again` starts setup at `welcome` whatever `onboarded` says and opens the panel, which is then kept open as PN14.11 says. It does not change `onboarded`. It is ignored in an engine where setup cannot run (PN14.1).
 - **PN14.10 Finishing.** Finishing, by `setup_next` on `tour` or by `setup_skip`, sets `onboarded`, saves the settings, removes the tour's session and ends setup. Nothing else ends it: connecting an agent, from the step or from Settings, does not. When setup is not running, connecting an agent from Settings sets `onboarded`, as it always has.
-- **PN14.11 Staying open.** While setup is running, this table says what an open panel does, in place of the closing rules of PN3 and PN9.2:
+- **PN14.11 Staying open.** While setup is running, an open panel is *kept* when it was opened on purpose for setup: at the start (PN3.12), by `setup_again` (PN14.9), or by hand (PN3.4: a click on the pill, "Open Panel", the toggle shortcut). A panel opened by hover (PN3.1) or by itself (PN3.7, PN3.8) is not kept: it shows the step, and the closing rules of PN3 apply to it as written, with the last two rows of the table as the only exceptions. It becomes kept when the person presses `setup_next` or `setup_back`. A kept panel stays kept until it closes. For a kept panel this table says what happens, in place of the closing rules of PN3 and PN9.2:
 
-  | What happens | Setup not aside | Setup aside (PN14.8) |
+  | What happens | Kept, setup not aside | Kept, setup aside (PN14.8) |
   |---|---|---|
-  | The pointer leaves, or a hold runs out | stays open | as PN3 says: a panel that PN3.8 opened, or counts as opened, for attention stays open while a request waits; otherwise a panel that setup was keeping open counts as opened by hand (PN3.3) |
+  | The pointer leaves, or a hold runs out | stays open | as PN3 says: a panel that PN3.8 opened, or counts as opened, for attention stays open while a request waits; otherwise it counts as opened by hand (PN3.3) |
   | The last waiting request is answered and the pointer is away (PN3.8) | stays open | aside ends with it (PN14.8), so the panel stays open |
   | Click on the pill, "Open Panel", the toggle shortcut, Escape | closes | closes |
   | Going to any session but the tour's, a real one or another sample | closes | closes |
   | Going to the tour's session (a click on its row, the jump shortcut, or passing its card to the terminal) | marks it seen; stays open | marks it seen; stays open |
   | Setup finishes (PN14.10) | closes at once | closes at once |
 
-  When aside ends with the panel open, it is "not aside" again and stays open. Closed, setup keeps its step, and the pill says `Set up` (PN2.11) when no session is listed. Opening the panel again by any route shows the step.
+  When aside ends with a kept panel open, it is "not aside" again and stays open. Closed, setup keeps its step, and the pill says `Set up` (PN2.11) when no session is listed. Opening the panel again by any route shows the step.
 - **PN14.12 Pictures.** In demo mode the demo names `setup-welcome`, `setup-connect`, `setup-sounds`, `setup-behaviour` and `setup-tour` show the open panel at that step with no session but the tour's, two agents listed as found and not connected in `connect`, and the tour at `asks`. Nothing is read or written.
 
 **Must do:**
@@ -202,7 +202,7 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
 - The `behaviour` step's two switches change the same two settings as the Settings window.
 - The `tour` step shows one sample session go through working, asking and done, each with its caption, with the `needs_you` and `finished` sounds; its card can be answered; nothing is sent to any agent, and no real session is changed.
 - While a real request waits on a card, setup is one line above the list and the cards are answered as always; setup returns to its step afterwards.
-- While a step is showing, the panel does not close because the pointer left it; closed by hand it keeps its step, and the tour's time does not pass while it is closed.
+- A panel opened for setup on purpose (at launch, by "Show Setup Again", or by a click on the pill) does not close because the pointer left it. One opened by hover or by an agent finishing or asking shows the step and closes the ordinary way. Closed, setup keeps its step, and the tour's time does not pass while it is closed.
 - "Show Setup Again" in Settings starts setup at `welcome` and leaves `onboarded` as it was.
 - A recording and a screenshot never start setup; `--demo setup-…` pictures each step.
 - A person whose settings file already has `onboarded` true sees no change at launch.
