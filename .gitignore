@@ -1,0 +1,39 @@
+# Rust build output
+target/
+
+# Swift build output
+.build/
+
+# Agent scratch folders
+.cc-writes/
+
+# --- new-project defaults ---
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+.env
+.env.*
+
+*.pem
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.next/
+out/
+dist/
+build/
+.vercel/
+.turbo/
+coverage/
+*.tsbuildinfo
+*.log
+npm-debug.log*
+.claude/settings.local.json
+# temper run records (local only)
+.temper/
+# temper run checkouts on Claude Code (EnterWorktree)
+.claude/worktrees/

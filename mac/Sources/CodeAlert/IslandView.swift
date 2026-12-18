@@ -1,0 +1,259 @@
+// The panel: the small pill beside the notch, and the open list hanging from it.
+
+import SwiftUI
+
+/// The curve the panel opens and closes on.
+func openAnimation(still: Bool) -> Animation? {
+    still ? nil : .timingCurve(0.33, 1, 0.68, 1, duration: OPEN_SECONDS)
+}
+
+struct IslandRoot: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let s = model.snap
+        let width = s.open ? model.openWidth : CGFloat(s.pill_w)
+        let height = s.open ? model.openHeight : CGFloat(s.pill_h)
+        let radius: CGFloat = s.open ? 24 : 11
+        ZStack(alignment: .top) {
+            if s.open || (!s.hidden && s.pill_w > 0.5) {
+                IslandShape(radius: radius)
+                    .fill(Ink.ink)
+                    .frame(width: width + 2 * EAR, height: height)
+            }
+            if !s.hidden {
+                PillView(model: model)
+                    .frame(width: CGFloat(s.pill_w), height: CGFloat(s.pill_h))
+                    .opacity(s.open ? 0 : 1)
+                    .allowsHitTesting(!s.open)
+            }
+            if model.showList {
+                OpenPanel(model: model)
+                    .frame(width: model.openWidth, height: model.openHeight, alignment: .top)
+                    .opacity(s.open ? 1 : 0)
+                    .mask(alignment: .top) {
+                        IslandShape(radius: radius).frame(width: width + 2 * EAR, height: height)
+                    }
+                    .allowsHitTesting(s.open)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .animation(openAnimation(still: s.still), value: s.open)
+        .animation(openAnimation(still: s.still), value: model.openHeight)
+        .animation(openAnimation(still: s.still), value: s.pill_w)
+        .ignoresSafeArea()
+        .preferredColorScheme(.dark)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Closed: the pill
+// ---------------------------------------------------------------------------
+
+struct PillView: View {
+    @ObservedObject var model: AppModel
+    @State private var hovered = false
+
+    /// The marks are drawn as large as the rows of the open list draw them.
+    private static let markScale: CGFloat = 1.15
+    private static let markWidth: CGFloat = 28
+
+    var body: some View {
+        let s = model.snap
+        Group {
+            if let pill = s.pill {
+                sides(pill, s)
+            } else if !s.has_notch {
+                Circle().fill(Ink.faint).frame(width: 6, height: 6)
+            } else {
+                Color.clear
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onHover { hovered = $0 }
+        .onTapGesture { model.send("toggle") }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(s.summary.isEmpty ? "Code Alert" : "Code Alert, \(s.summary)")
+        .accessibilityHint("Opens the list of sessions")
+        .accessibilityAddTraits(.isButton)
+    }
+
+    /// Left of the notch: who, or how many. Right of it: a mark for each session. Both sides keep
+    /// their width whatever they show, with the contents centred in each; what goes in them is the core's choice.
+    private func sides(_ pill: Pill, _ s: Snapshot) -> some View {
+        let side = max(0, CGFloat(s.pill_w - s.middle_w) / 2)
+        return HStack(spacing: 0) {
+            HStack(spacing: 6) {
+                if let name = pill.name {
+                    Badge(letters: name.badge, color: Color(name.badge_color), agent: name.agent)
+                    Text(name.text).font(.system(size: 12)).foregroundStyle(Ink.text).lineLimit(1).truncationMode(.tail)
+                    if !name.verb.isEmpty {
+                        Text(name.verb).font(.system(size: 12)).foregroundStyle(Color(name.verb_color)).lineLimit(1).fixedSize()
+                    }
+                } else {
+                    Text(pill.words).font(.system(size: 12)).foregroundStyle(Color(pill.words_color)).lineLimit(1).fixedSize()
+                }
+            }
+            // Each side's contents sit in the middle of it, between the pill's end and the notch.
+            .padding(.horizontal, 8)
+            .frame(width: side)
+            Spacer(minLength: 0).frame(width: CGFloat(s.middle_w))
+            HStack(spacing: 0) {
+                ForEach(Array(pill.marks.enumerated()), id: \.offset) { i, mark in
+                    // A session by itself has room for the subagents that split off beside it.
+                    let alone = pill.marks.count == 1 && mark.more == 0
+                    WaveView(wave: mark.wave, stamp: model.snapTime, scale: mark.wave.kids.isEmpty ? PillView.markScale : 1, perk: hovered, lag: Double(i) * 0.37, still: s.still)
+                        .frame(width: alone ? (mark.wave.kids.isEmpty ? 34 : 46) : PillView.markWidth)
+                    if mark.more > 0 {
+                        Text("\(mark.more)").font(.system(size: 12)).foregroundStyle(Ink.dim).fixedSize().padding(.leading, 1)
+                    }
+                }
+                if !pill.status.isEmpty {
+                    Text(pill.status).font(.system(size: 12)).foregroundStyle(Color(pill.status_color)).lineLimit(1).padding(.leading, 4)
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(width: side)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Open: the header and the list
+// ---------------------------------------------------------------------------
+
+struct OpenPanel: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        let s = model.snap
+        VStack(spacing: 0) {
+            HeaderView(model: model)
+                .frame(height: model.headerHeight)
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 7) {
+                    if let empty = s.empty {
+                        EmptyCard(model: model, empty: empty)
+                    }
+                    ForEach(s.sessions) { card in
+                        SessionCard(model: model, card: card, flashing: card.pending != nil && card.pending?.req == s.flash)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    model.contentHeight = max(height, 40)
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .coordinateSpace(.named("list"))
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { model.setViewport($0) }
+            .padding(.horizontal, 10)
+            .padding(.top, 2)
+            .padding(.bottom, 10)
+        }
+    }
+}
+
+struct HeaderView: View {
+    @ObservedObject var model: AppModel
+    /// When the quit button was clicked once and is waiting for the second click.
+    @State private var quitArmed: Date?
+
+    var body: some View {
+        let s = model.snap
+        HStack(spacing: 4) {
+            Text(s.summary)
+                .font(.system(size: 13))
+                .foregroundStyle(s.summary_need ? Ink.need : Ink.text)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            IconButton(symbol: s.settings.sounds_on ? "speaker.wave.2.fill" : "speaker.slash.fill", tip: s.settings.sounds_on ? "Sounds are on" : "Sounds are off", tint: s.settings.sounds_on ? nil : Ink.coral) {
+                model.send("toggle_sounds")
+            }
+            IconButton(symbol: "slider.horizontal.3", tip: "Settings") {
+                model.send("open_settings")
+            }
+            if quitArmed != nil {
+                // After one click the quit button turns into a "Quit?" that needs a second click.
+                Button("Quit?") { model.send("quit") }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundStyle(Ink.coral)
+                    .frame(width: 52, height: 26)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Ink.coral.opacity(0.2)))
+                    .help("Click again to quit Code Alert")
+            } else {
+                IconButton(symbol: "power", tip: "Quit Code Alert") {
+                    let armed = Date()
+                    quitArmed = armed
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 4) {
+                        if quitArmed == armed { quitArmed = nil }
+                    }
+                }
+            }
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, 14)
+        .onChange(of: s.open) { _, open in
+            if !open { quitArmed = nil }
+        }
+    }
+}
+
+struct IconButton: View {
+    let symbol: String
+    let tip: String
+    var tint: Color?
+    let action: () -> Void
+    @State private var hovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(tint ?? Ink.text.opacity(hovered ? 1 : 0.8))
+                .frame(width: 28, height: 26)
+                .background(RoundedRectangle(cornerRadius: 6).fill(hovered ? Ink.cardHover : .clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovered = $0 }
+        .help(tip)
+        .accessibilityLabel(tip)
+    }
+}
+
+/// Shown when no agent is running, or when agents were found that are not connected yet.
+struct EmptyCard: View {
+    @ObservedObject var model: AppModel
+    let empty: EmptyState
+
+    var body: some View {
+        let size = model.textSize
+        VStack(alignment: .leading, spacing: 6) {
+            if empty.connect {
+                Text("Connect your coding agents").font(.system(size: size + 1, weight: .semibold)).foregroundStyle(Ink.text)
+                Text("Found on this Mac: \(empty.found.joined(separator: ", ")). Connecting adds a small hook entry to each one's settings, with a backup first. You can remove it again in Settings.")
+                    .font(.system(size: small(size - 1)))
+                    .foregroundStyle(Ink.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Button("Connect them") { model.send("set_up_agents") }
+                        .buttonStyle(PillButtonStyle(fill: Ink.mint, text: Ink.ink))
+                    Button("Choose…") { model.send("open_settings") }
+                        .buttonStyle(PillButtonStyle(fill: Ink.cardHover, text: Ink.text, outline: Ink.line))
+                    Button("Not now") { model.send("skip_set_up") }
+                        .buttonStyle(QuietButtonStyle())
+                }
+            } else {
+                Text("No agents running").font(.system(size: size + 1, weight: .semibold)).foregroundStyle(Ink.text)
+                Text("Start one in your terminal and it will show up here.").font(.system(size: small(size - 1))).foregroundStyle(Ink.dim)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 13).fill(Ink.card))
+        .overlay(RoundedRectangle(cornerRadius: 13).strokeBorder(Ink.line, lineWidth: 1))
+    }
+}

@@ -1,0 +1,4 @@
+# temper config (committed). Edit freely.
+docs_root = "docs/temper"
+test_command = "cd app && cargo test"
+ci = []

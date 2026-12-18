@@ -1,0 +1,2093 @@
+//! The app without a window: it listens for agents, decides when the panel opens and closes, carries
+//! out what the person clicks, and describes what should be on screen.
+//!
+//! A front end calls `update` whenever something happened (a message from an agent, the pointer
+//! entering or leaving the panel, a click, a timer) and draws the `Snapshot` it gets back. The
+//! snapshot says when to call again at the latest, so nothing here needs to be polled.
+
+use crate::agents::{self, Answers, AGENTS, NOT_YET};
+use crate::installer::{self, Status};
+use crate::model::{
+    count_subagents, demo_store, demo_store_asks, demo_store_busy, demo_store_calm, one_line, save_words, suggestion_words, Effect, OnScreen, Outcome, Pending, Phase,
+    Press, RequestRef, Session, SessionRef, Store, SuggestionKind,
+};
+use crate::normalize::Ask;
+use crate::palette::{CORAL, DIM, DONE, FAINT, NEED, TEXT, TINTS, WORK};
+use crate::present::{self, agent_name, gather_answers, gets_full_card, plain_reply, request_phrase, subagent_split};
+use crate::respond::Decision;
+use crate::server::{Incoming, Server};
+use crate::settings::{Settings, OWN_SOUNDS, SOUND_MOMENTS, SYSTEM_SOUNDS};
+use crate::sound::{sound_file, Sounds};
+use crate::wave;
+use crate::{jump, paths};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Seconds with no agent working before "hide when idle" hides the pill.
+const IDLE_HIDE: Duration = Duration::from_secs(30);
+/// How long the pointer may be outside the open panel before it closes.
+const LEAVE_GRACE: Duration = Duration::from_millis(350);
+/// How long the panel stays open after it was opened by a click or shortcut.
+const MANUAL_HOLD: Duration = Duration::from_secs(4);
+/// Time between checks that the hooks are still in place.
+const HOOK_CHECK: Duration = Duration::from_secs(20);
+/// Repairs allowed per agent inside `REPAIR_WINDOW` before giving up.
+const REPAIR_LIMIT: usize = 3;
+const REPAIR_WINDOW: Duration = Duration::from_secs(600);
+/// How long a card flashes after a press that did not take effect.
+const FLASH: Duration = Duration::from_millis(450);
+/// How often quiet sessions are swept and reminders checked.
+const SWEEP: Duration = Duration::from_secs(1);
+/// The longest the front end waits before asking again while the panel is open (its clocks tick).
+const OPEN_TICK: Duration = Duration::from_secs(1);
+/// The same while it is closed and sessions are listed.
+const CLOSED_TICK: Duration = Duration::from_secs(5);
+
+/// Width of the pill on each side of the notch. It never changes, so the pill never takes more of the menu bar.
+pub const PILL_SIDE: f32 = 140.0;
+/// The most marks the pill shows; with more sessions than that, some share one.
+pub const PILL_MARKS: usize = 4;
+/// Width of the pill's middle on screens without a notch.
+pub const NO_NOTCH_GAP: f32 = 10.0;
+
+type Rgb = [u8; 3];
+
+// ---------------------------------------------------------------------------
+// What the front end tells the engine
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct Screen {
+    /// Width of the camera notch, 0 when there is none.
+    pub notch_w: f32,
+    /// Height of the strip the pill lives in (the notch or the menu bar).
+    pub bar_h: f32,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SesId {
+    pub key: String,
+    pub sample: bool,
+}
+
+impl SesId {
+    fn of(s: &Session) -> Self {
+        Self { key: s.key.clone(), sample: s.sample }
+    }
+    fn to_ref(&self) -> SessionRef {
+        SessionRef { key: self.key.clone(), sample: self.sample }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReqId {
+    pub key: String,
+    pub sample: bool,
+    pub conn: u64,
+}
+
+impl ReqId {
+    fn of(r: &RequestRef) -> Self {
+        Self { key: r.session.key.clone(), sample: r.session.sample, conn: r.conn }
+    }
+    fn to_ref(&self) -> RequestRef {
+        RequestRef { session: SessionRef { key: self.key.clone(), sample: self.sample }, conn: self.conn }
+    }
+}
+
+/// A card the front end found wholly on screen, with where its text box and buttons are.
+#[derive(Deserialize, Clone, Debug)]
+pub struct Seen {
+    pub req: ReqId,
+    pub x: f32,
+    pub y: f32,
+    /// Its whole action text can be seen: it fits, or its box is scrolled to the end.
+    #[serde(default)]
+    pub readable: bool,
+}
+
+/// Something the person did.
+#[derive(Deserialize, Clone, Debug)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Act {
+    Allow { req: ReqId },
+    Deny { req: ReqId, #[serde(default)] note: String },
+    /// "Allow and remember", with the tick of every suggestion in the order they were listed.
+    AllowAlways { req: ReqId, ticks: Vec<bool> },
+    /// Leave it to the agent's own prompt.
+    PassThrough { req: ReqId },
+    /// Answers to the agent's questions: what was picked and typed for each.
+    Answer { req: ReqId, picked: Vec<Vec<usize>>, typed: Vec<String> },
+    Jump { ses: SesId },
+    MarkRead { ses: SesId },
+    Remove { ses: SesId },
+    OpenSettings,
+    ToggleSounds,
+    SetUpAgents,
+    SkipSetUp,
+    /// The pill was clicked, or "Open Panel" chosen.
+    Toggle,
+    /// Escape was pressed in the panel.
+    Escape,
+    Quit,
+    /// A system-wide shortcut: "toggle", "allow", "deny" or "jump".
+    Hotkey { id: String },
+    SetSettings { settings: Box<Settings> },
+    Connect { id: String },
+    Disconnect { id: String },
+    ConnectAll,
+    RemoveEverything,
+    TestSound { name: String },
+    ShowSamples,
+    ClearSamples,
+}
+
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+pub struct Input {
+    pub screen: Option<Screen>,
+    /// The pointer is on the panel's window (the pill when closed, the list when open).
+    pub pointer_in: bool,
+    /// A text box in the panel has the keyboard.
+    pub typing: bool,
+    /// Bundle id of the app in front.
+    pub front_app: Option<String>,
+    /// The person asked macOS to reduce motion.
+    pub still: bool,
+    /// The cards wholly on screen, top to bottom. Empty unless the panel is fully open.
+    pub on_screen: Vec<Seen>,
+    pub actions: Vec<Act>,
+}
+
+// ---------------------------------------------------------------------------
+// What the engine tells the front end
+// ---------------------------------------------------------------------------
+
+/// How a creature looks. `since` counts from when the snapshot was made.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Wave {
+    pub phase: u8,
+    pub since: f32,
+    pub long: bool,
+    pub unread: bool,
+    /// Subagents beside it: seconds since each split off, and since it came back (-1 while it runs).
+    pub kids: Vec<[f32; 2]>,
+    /// The colour it works in, so sessions can be told apart. Other states keep their own colours.
+    pub tint: Rgb,
+    /// At work, but nothing heard from it for longer than the person allows.
+    pub stalled: bool,
+}
+
+/// One mark in the closed pill: a session, or several that share it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub wave: Wave,
+    /// How many sessions it stands for when that is more than one, else 0.
+    pub more: usize,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Tag {
+    pub text: String,
+    pub color: Rgb,
+    /// A plain grey tag, as opposed to one in the colour of what it names.
+    pub plain: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Line {
+    pub text: String,
+    pub color: Rgb,
+    /// How many rows it may take.
+    pub rows: u32,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SubRow {
+    pub name: String,
+    /// "Working · 48s"
+    pub state: String,
+    /// The agent it belongs to.
+    pub who: String,
+    pub over: bool,
+    pub waiting: bool,
+    /// What it is doing right now; nothing once it has finished.
+    pub activity: Option<String>,
+    pub wave: Wave,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Subs {
+    pub count: usize,
+    /// Drawn darker, inside the box of a session that needs the person.
+    pub dark: bool,
+    pub rows: Vec<SubRow>,
+    pub more: Option<String>,
+    /// How many are running and how many are done, in words.
+    pub summary: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct SuggestionView {
+    pub words: String,
+    pub saved: Option<String>,
+    /// "narrow", "broad" or "not_sendable".
+    pub kind: &'static str,
+    pub ticked: bool,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ChoiceView {
+    pub label: String,
+    pub description: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct QuestionView {
+    pub text: String,
+    pub header: String,
+    pub multi: bool,
+    pub choices: Vec<ChoiceView>,
+}
+
+/// What a card says when its request arrived with text cut out of it.
+pub const CUT_NOTE: &str = "Part of this was too large to reach Code Alert, so it can't be approved or answered from here.";
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PendingView {
+    pub req: ReqId,
+    /// "approval", "question" or "plan".
+    pub ask: &'static str,
+    /// The agent's name, for "Claude Code asks".
+    pub agent: String,
+    pub heading: String,
+    pub detail: String,
+    pub too_large: bool,
+    pub not_shown: usize,
+    /// Why this request can only be turned down or handed back, when part of it never reached the
+    /// app. Empty for a request that arrived whole.
+    pub cut_note: &'static str,
+    pub read: bool,
+    pub can_always: bool,
+    pub suggestions: Vec<SuggestionView>,
+    pub questions: Vec<QuestionView>,
+    pub plan: String,
+    /// Requests from this session waiting behind this one.
+    pub queued: usize,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Card {
+    pub id: SesId,
+    /// Shows its prompt and reply; otherwise it takes one line.
+    pub full: bool,
+    pub needs: bool,
+    pub wave: Wave,
+    pub project: Option<String>,
+    pub worktree: Option<String>,
+    pub name: String,
+    pub tags: Vec<Tag>,
+    /// How long ago it was heard from; nothing when the unread mark takes its place.
+    pub age: Option<String>,
+    pub prompt: Option<String>,
+    pub line: Option<Line>,
+    /// The agent's last words, for a tooltip.
+    pub tip: Option<String>,
+    pub subs: Option<Subs>,
+    pub pending: Option<PendingView>,
+    /// Waiting for the person where only the agent's own window can answer.
+    pub attention: bool,
+}
+
+/// The session the pill names on its left.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PillName {
+    /// The agent's id, such as "claude", so a front end can show its mark.
+    pub agent: String,
+    pub badge: String,
+    pub badge_color: Rgb,
+    /// The session's title when it is the only one, otherwise its project: there is less room.
+    pub text: String,
+    /// Why it is named among several ("asks", "failed"), or nothing.
+    pub verb: String,
+    pub verb_color: Rgb,
+}
+
+/// The closed pill. What it shows depends on how many sessions there are; its size does not.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Pill {
+    /// Named on the left: the only session, or the one among several that wants a look.
+    pub name: Option<PillName>,
+    /// What the left says when no session is named: how many are working, or how many need the person.
+    pub words: String,
+    pub words_color: Rgb,
+    /// On the right, a mark for each session, or for several that share one.
+    pub marks: Vec<Mark>,
+    /// With a single session, what it is doing, after its mark.
+    pub status: String,
+    pub status_color: Rgb,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Empty {
+    /// Offer to connect the agents found; otherwise just say nothing is running.
+    pub connect: bool,
+    pub found: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct AgentRow {
+    pub id: String,
+    pub name: String,
+    pub badge: String,
+    pub color: Rgb,
+    /// "missing", "installed", "partial" or "broken".
+    pub status: &'static str,
+    pub detail: Option<String>,
+    pub file: String,
+    pub can: &'static str,
+    pub checked: bool,
+    pub note: Option<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct AgentsView {
+    pub found: Vec<AgentRow>,
+    pub absent: Vec<String>,
+    pub not_yet: Vec<String>,
+    pub note: Option<String>,
+    pub launcher: String,
+    /// (what, path) for the About page.
+    pub files: Vec<(String, String)>,
+    pub version: String,
+    /// (key, name, explanation) of each moment a sound can play at.
+    pub sound_moments: Vec<(String, String, String)>,
+    pub own_sounds: Vec<String>,
+    pub system_sounds: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct PlaySound {
+    pub path: String,
+    pub volume: f32,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub live: bool,
+    pub open: bool,
+    /// The pill is hidden entirely (nothing to show and "hide when idle" is on).
+    pub hidden: bool,
+    /// There is something to open the panel for.
+    pub has_content: bool,
+    pub still: bool,
+    pub pill_w: f32,
+    pub pill_h: f32,
+    /// Width of the pill's middle: the notch, or a small gap on screens without one.
+    pub middle_w: f32,
+    pub has_notch: bool,
+    /// One line for the open panel's header.
+    pub summary: String,
+    pub summary_need: bool,
+    /// The closed pill, when there is a session to show.
+    pub pill: Option<Pill>,
+    pub empty: Option<Empty>,
+    pub sessions: Vec<Card>,
+    /// A card whose answer did not take effect, to flash briefly.
+    pub flash: Option<ReqId>,
+    /// Claim the open/close and jump shortcuts.
+    pub hotkeys_base: bool,
+    /// Claim the allow and deny shortcuts.
+    pub hotkeys_answer: bool,
+    /// Sounds to play now.
+    pub sounds: Vec<PlaySound>,
+    /// Call `update` again after this many milliseconds at the latest.
+    pub next_wake_ms: Option<u64>,
+    pub quit: bool,
+    /// Show the settings window now.
+    pub show_settings: bool,
+    pub settings: Settings,
+    pub agents: AgentsView,
+}
+
+// ---------------------------------------------------------------------------
+// The engine
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Opened {
+    Hover,
+    Manual,
+    Attention,
+    Done,
+}
+
+/// How the engine was started.
+#[derive(Deserialize, Default, Debug)]
+#[serde(default)]
+pub struct Config {
+    /// "live" (the real thing), "samples" (the real thing plus made-up sessions) or "demo" (made-up sessions only,
+    /// nothing read or written).
+    pub mode: String,
+    /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy" or "solo".
+    pub demo: String,
+}
+
+pub struct Engine {
+    live: bool,
+    home: PathBuf,
+    settings: Settings,
+    store: Store,
+    server: Option<Server>,
+    sounds: Sounds,
+    watch: OnScreen,
+    screen: Screen,
+    front_app: Option<String>,
+    still: bool,
+    /// The person had the panel open: they opened it, or the pointer was in it.
+    looked: bool,
+
+    open: bool,
+    opened: Opened,
+    hover_since: Option<Instant>,
+    left_since: Option<Instant>,
+    pin_until: Option<Instant>,
+    attention_dismissed: bool,
+    quiet_since: Option<Instant>,
+    flash: Option<(RequestRef, Instant)>,
+    /// Which of the working colours each session has. A session keeps its colour for as long as it is listed.
+    tints: BTreeMap<String, (usize, u64)>,
+    /// Counts the colours handed out, so it is known which was given longest ago.
+    tint_turn: u64,
+
+    statuses: BTreeMap<&'static str, Status>,
+    notes: BTreeMap<String, String>,
+    last_hook_check: Option<Instant>,
+    repairs: BTreeMap<&'static str, Vec<Instant>>,
+    last_sweep: Instant,
+
+    play: Vec<PlaySound>,
+    quit: bool,
+    show_settings: bool,
+}
+
+fn remaining(until: Instant, now: Instant) -> Duration {
+    until.saturating_duration_since(now).max(Duration::from_millis(10))
+}
+
+fn phase_color(phase: Phase) -> Rgb {
+    match phase {
+        Phase::Ready => FAINT,
+        Phase::Thinking | Phase::Tool | Phase::Subagents | Phase::Compacting => WORK,
+        Phase::NeedsApproval | Phase::Question | Phase::PlanReview | Phase::Attention => NEED,
+        Phase::Done => DONE,
+        Phase::Failed => CORAL,
+    }
+}
+
+impl Engine {
+    /// Starts the real thing: loads the preferences, writes the launcher and listens for agents.
+    /// `wake` is called from other threads whenever a message arrived.
+    pub fn start(config: &Config, wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self, String> {
+        let now = Instant::now();
+        if config.mode == "demo" {
+            let store = match config.demo.as_str() {
+                "asks" => demo_store_asks(now),
+                "calm" => demo_store_calm(now),
+                "busy" => demo_store_busy(now),
+                "solo" => {
+                    let mut store = demo_store_calm(now);
+                    store.sessions.retain(|s| s.key == "claude:w1");
+                    store
+                }
+                // The plan and the question of "asks", as they look when they arrived cut.
+                "cut" => {
+                    let mut store = demo_store_asks(now);
+                    store.sessions.iter_mut().filter_map(|s| s.pending.as_mut()).for_each(|p| p.cut = p.ask != Ask::Approval);
+                    store
+                }
+                "empty" => Store::default(),
+                _ => demo_store(now),
+            };
+            // A demo reads and writes nothing, so any folder will do for its home.
+            return Ok(Self::with(false, paths::real_home().unwrap_or_default(), Settings::default(), store, None, now));
+        }
+        let home = paths::real_home().ok_or("Code Alert needs a home folder (HOME is not set), so it has nowhere safe to keep its files.")?;
+        let settings = Settings::load(&paths::settings_path(&home));
+        let socket = paths::socket_path(&home);
+        // One copy at a time: a second one would fight over the socket.
+        if socket.exists() && std::os::unix::net::UnixStream::connect(&socket).is_ok() {
+            return Err("Code Alert is already running.".into());
+        }
+        // Point the launcher that hooks call at the helper next to this program.
+        let helper = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join(paths::BRIDGE_NAME)))
+            .unwrap_or_else(|| PathBuf::from(paths::BRIDGE_NAME));
+        if let Err(e) = installer::write_launcher(&home, &helper) {
+            eprintln!("Code Alert could not write its launcher: {e}");
+        }
+        let server = match Server::start(&socket, wake) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("Code Alert could not start listening for agents: {e}");
+                None
+            }
+        };
+        let store = if config.mode == "samples" { demo_store(now) } else { Store::default() };
+        let mut engine = Self::with(true, home, settings, store, server, now);
+        engine.refresh_statuses(now);
+        Ok(engine)
+    }
+
+    /// An engine around the given sessions. When not `live` it reads and writes nothing and plays nothing.
+    pub fn with(live: bool, home: PathBuf, settings: Settings, store: Store, server: Option<Server>, now: Instant) -> Self {
+        Self {
+            live,
+            home,
+            settings,
+            store,
+            server,
+            sounds: Sounds::new(live),
+            watch: OnScreen::default(),
+            screen: Screen { notch_w: 0.0, bar_h: 24.0 },
+            front_app: None,
+            still: false,
+            looked: false,
+            open: false,
+            opened: Opened::Manual,
+            hover_since: None,
+            left_since: None,
+            pin_until: None,
+            attention_dismissed: false,
+            quiet_since: Some(now),
+            flash: None,
+            tints: BTreeMap::new(),
+            tint_turn: 0,
+            statuses: BTreeMap::new(),
+            notes: BTreeMap::new(),
+            last_hook_check: None,
+            repairs: BTreeMap::new(),
+            last_sweep: now,
+            play: vec![],
+            quit: false,
+            show_settings: false,
+        }
+    }
+
+    /// Opens or closes the panel outright (for pictures of it).
+    pub fn force_open(&mut self, open: bool, now: Instant) {
+        self.open = open;
+        self.opened = Opened::Manual;
+        self.pin_until = open.then(|| now + Duration::from_secs(3600));
+    }
+
+    fn save_settings(&self) {
+        if self.live {
+            self.settings.save(&paths::settings_path(&self.home));
+        }
+    }
+
+    fn send(&self, conn: u64, reply: &crate::proto::Reply) {
+        if let Some(server) = &self.server {
+            server.reply(conn, reply);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Hooks
+    // ------------------------------------------------------------------
+
+    fn refresh_statuses(&mut self, now: Instant) {
+        self.statuses = AGENTS.iter().map(|a| (a.id, installer::status(a, &self.home))).collect();
+        self.last_hook_check = Some(now);
+    }
+
+    fn connect(&mut self, id: &str) {
+        let Some(spec) = agents::find(id) else { return };
+        if !self.live {
+            return;
+        }
+        match installer::install(spec, &self.home) {
+            Ok(out) => {
+                self.settings.managed_agents.insert(spec.id.to_string());
+                let note = out.note.unwrap_or_else(|| {
+                    if out.changed {
+                        "Connected. Restart sessions that are already running so they pick it up.".to_string()
+                    } else {
+                        "Already connected.".to_string()
+                    }
+                });
+                self.notes.insert(spec.id.to_string(), note);
+            }
+            Err(e) => {
+                self.notes.insert(spec.id.to_string(), e);
+            }
+        }
+    }
+
+    fn disconnect(&mut self, id: &str) {
+        let Some(spec) = agents::find(id) else { return };
+        if !self.live {
+            return;
+        }
+        let note = match installer::uninstall(spec, &self.home) {
+            Ok(_) => {
+                // Only an agent that really was disconnected stops being put back.
+                self.settings.managed_agents.remove(spec.id);
+                "Disconnected.".to_string()
+            }
+            Err(e) => e,
+        };
+        self.notes.insert(spec.id.to_string(), note);
+    }
+
+    fn connect_all(&mut self, now: Instant) {
+        if !self.live {
+            return;
+        }
+        let ids: Vec<&'static str> = AGENTS.iter().filter(|a| installer::detected(a, &self.home)).map(|a| a.id).collect();
+        for id in ids {
+            self.connect(id);
+        }
+        self.settings.onboarded = true;
+        self.save_settings();
+        self.refresh_statuses(now);
+    }
+
+    fn check_hooks(&mut self, now: Instant) {
+        let due = self.last_hook_check.map(|t| now.saturating_duration_since(t) >= HOOK_CHECK).unwrap_or(true);
+        if !due {
+            return;
+        }
+        self.refresh_statuses(now);
+        if !self.settings.auto_repair {
+            return;
+        }
+        let broken: Vec<&'static str> = self
+            .statuses
+            .iter()
+            .filter(|(id, st)| self.settings.managed_agents.contains(**id) && matches!(st, Status::Partial(_) | Status::Missing))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut repaired = false;
+        for id in broken {
+            let log = self.repairs.entry(id).or_default();
+            log.retain(|t| now.saturating_duration_since(*t) < REPAIR_WINDOW);
+            if log.len() >= REPAIR_LIMIT {
+                self.notes.insert(id.to_string(), "Another tool keeps removing these entries, so Code Alert stopped putting them back. Use Repair to try again.".to_string());
+                continue;
+            }
+            log.push(now);
+            if let Some(spec) = agents::find(id) {
+                if installer::install(spec, &self.home).is_ok() {
+                    self.notes.insert(id.to_string(), "Hooks were changed by another tool and have been put back.".to_string());
+                    repaired = true;
+                }
+            }
+        }
+        if repaired {
+            self.refresh_statuses(now);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Opening and closing
+    // ------------------------------------------------------------------
+
+    fn reveal(&mut self, reason: Opened, key: &str, now: Instant) {
+        if self.settings.smart_suppression {
+            // The person is already looking at that agent's terminal.
+            let real = SessionRef { key: key.to_string(), sample: false };
+            if let (Some(front), Some(s)) = (self.front_app.as_ref(), self.store.find(&real)) {
+                // Rex and tmux keep many sessions in one window: having it in front says nothing about this one.
+                let shared = ["REX_BLOCK", "TMUX_PANE"].iter().any(|k| s.ctx.env.get(*k).map(|v| !v.is_empty()).unwrap_or(false));
+                if !shared && s.ctx.env.get("__CFBundleIdentifier").map(|b| b == front).unwrap_or(false) && !self.open {
+                    return;
+                }
+            }
+        }
+        match reason {
+            Opened::Attention => {
+                if !self.settings.expand_for_attention {
+                    return;
+                }
+                self.attention_dismissed = false;
+                self.opened = Opened::Attention;
+            }
+            Opened::Done => {
+                if !self.settings.expand_when_done {
+                    return;
+                }
+                let until = now + seconds(self.settings.done_dwell);
+                self.pin_until = Some(self.pin_until.map(|t| t.max(until)).unwrap_or(until));
+                if !self.open {
+                    self.opened = Opened::Done;
+                }
+            }
+            _ => self.opened = reason,
+        }
+        self.open = true;
+        self.left_since = None;
+    }
+
+    fn toggle(&mut self, now: Instant) {
+        if self.open {
+            self.open = false;
+            self.attention_dismissed = true;
+            self.pin_until = None;
+        } else {
+            self.open = true;
+            self.opened = Opened::Manual;
+            self.pin_until = Some(now + MANUAL_HOLD);
+            self.left_since = None;
+        }
+    }
+
+    fn sound(&mut self, moment: &str) {
+        if let Some((file, volume)) = self.sounds.pick(moment, &self.settings) {
+            self.play.push(PlaySound { path: file.display().to_string(), volume });
+        }
+    }
+
+    fn handle_effects(&mut self, effects: Vec<Effect>, now: Instant) {
+        for e in effects {
+            match e {
+                Effect::Sound(moment) => self.sound(moment),
+                Effect::RevealForAttention(key) => self.reveal(Opened::Attention, &key, now),
+                Effect::RevealForDone(key) => self.reveal(Opened::Done, &key, now),
+                Effect::Reply(conn, reply) => self.send(conn, &reply),
+            }
+        }
+    }
+
+    /// Messages from agents.
+    fn pump(&mut self, now: Instant) {
+        let mut incoming = vec![];
+        if let Some(server) = &self.server {
+            while let Ok(m) = server.rx.try_recv() {
+                incoming.push(m);
+            }
+        }
+        for m in incoming {
+            match m {
+                Incoming::Message { conn, envelope } => {
+                    let effects = self.store.apply(&envelope, conn, &self.settings, now);
+                    if std::env::var_os("CODE_ALERT_DEBUG").is_some() {
+                        eprintln!("code-alert: {} {} -> {} sessions, effects {:?}", envelope.source, envelope.event, self.store.sessions.len(), effects);
+                    }
+                    self.handle_effects(effects, now);
+                }
+                Incoming::Closed { conn } => self.store.connection_closed(conn, now),
+            }
+        }
+    }
+
+    /// Carries out an answer from a click or a shortcut; the store applies every guard.
+    /// Applies a press, and says whether it took effect.
+    fn press(&mut self, press: Press, now: Instant) -> bool {
+        match self.store.press(&self.watch, press, self.open, now) {
+            Outcome::Send(conn, reply) => {
+                self.send(conn, &reply);
+                true
+            }
+            Outcome::Cleared => true,
+            Outcome::Flash(card) => {
+                self.flash = Some((card, now));
+                false
+            }
+            Outcome::OpenPanel => {
+                if !self.open {
+                    self.toggle(now);
+                }
+                false
+            }
+            Outcome::Nothing => false,
+        }
+    }
+
+    /// The request `req` names, if it is still the one on its session's card.
+    fn pending_mut(&mut self, req: &ReqId) -> Option<&mut Pending> {
+        self.store.find_mut(&req.to_ref().session)?.pending.as_mut().filter(|p| p.conn == req.conn)
+    }
+
+    /// Marks the session seen and gives back where it runs, if there is somewhere to go. A sample
+    /// has no terminal behind it: what it says about one is made up, so it gives back nothing.
+    fn seen_and_place(&mut self, ses: &SesId) -> Option<crate::proto::BridgeContext> {
+        let s = self.store.find_mut(&ses.to_ref())?;
+        s.unread = false;
+        (!s.sample).then(|| s.ctx.clone())
+    }
+
+    fn jump(&mut self, ses: &SesId) {
+        if let Some(ctx) = self.seen_and_place(ses) {
+            if self.live {
+                jump::jump(&ctx);
+            }
+        }
+        self.open = false;
+        self.attention_dismissed = true;
+        self.pin_until = None;
+    }
+
+    fn act(&mut self, action: Act, now: Instant) {
+        match action {
+            Act::Allow { req } => {
+                self.press(Press::Click(req.to_ref(), Decision::Allow), now);
+            }
+            Act::Deny { req, note } => {
+                self.press(Press::Click(req.to_ref(), Decision::Deny(note)), now);
+            }
+            Act::AllowAlways { req, ticks } => {
+                // The ticks are the person's, for exactly this request; the store sends only ticked entries.
+                let Some(p) = self.pending_mut(&req) else { return };
+                if ticks.len() != p.suggestions.len() {
+                    return;
+                }
+                for (s, t) in p.suggestions.iter_mut().zip(ticks) {
+                    s.ticked = t && s.kind != SuggestionKind::NotSendable;
+                }
+                self.press(Press::Click(req.to_ref(), Decision::AllowAlways), now);
+            }
+            Act::PassThrough { req } => {
+                // Only a request that was handed back has a prompt waiting in the terminal.
+                if self.press(Press::Click(req.to_ref(), Decision::PassThrough), now) {
+                    self.jump(&SesId { key: req.key, sample: req.sample });
+                }
+            }
+            Act::Answer { req, picked, typed } => {
+                let Some(p) = self.pending_mut(&req) else { return };
+                if picked.len() != p.questions.len() || typed.len() != p.questions.len() {
+                    return;
+                }
+                p.picked = picked;
+                p.typed = typed;
+                if let Some(answers) = gather_answers(p) {
+                    self.press(Press::Click(req.to_ref(), Decision::Answer(answers)), now);
+                }
+            }
+            Act::Jump { ses } => self.jump(&ses),
+            Act::MarkRead { ses } => {
+                if let Some(s) = self.store.find_mut(&ses.to_ref()) {
+                    s.unread = false;
+                }
+            }
+            Act::Remove { ses } => {
+                for (conn, reply) in self.store.remove_at(&ses.to_ref(), now) {
+                    self.send(conn, &reply);
+                }
+            }
+            Act::OpenSettings => {
+                self.show_settings = true;
+                self.refresh_statuses(now);
+            }
+            Act::ToggleSounds => {
+                self.settings.sounds_on = !self.settings.sounds_on;
+                self.save_settings();
+            }
+            Act::SetUpAgents => self.connect_all(now),
+            Act::SkipSetUp => {
+                self.settings.onboarded = true;
+                self.save_settings();
+            }
+            Act::Toggle => self.toggle(now),
+            Act::Escape => {
+                if self.open {
+                    self.toggle(now);
+                }
+            }
+            Act::Quit => self.quit = true,
+            Act::Hotkey { id } => match id.as_str() {
+                "toggle" => self.toggle(now),
+                "allow" => {
+                    self.press(Press::AllowKey, now);
+                }
+                "deny" => {
+                    self.press(Press::DenyKey, now);
+                }
+                "jump" => {
+                    if let Some(ses) = self.store.headline().map(SesId::of) {
+                        self.jump(&ses);
+                    }
+                }
+                _ => {}
+            },
+            Act::SetSettings { settings } => {
+                if *settings != self.settings {
+                    self.settings = *settings;
+                    self.save_settings();
+                }
+            }
+            Act::Connect { id } => {
+                self.connect(&id);
+                self.settings.onboarded = true;
+                self.save_settings();
+                self.refresh_statuses(now);
+            }
+            Act::Disconnect { id } => {
+                self.disconnect(&id);
+                self.save_settings();
+                self.refresh_statuses(now);
+            }
+            Act::ConnectAll => self.connect_all(now),
+            Act::RemoveEverything => {
+                if !self.live {
+                    return;
+                }
+                let results = installer::uninstall_all(&self.home);
+                self.settings.managed_agents.clear();
+                let failed: Vec<String> = results.iter().filter_map(|(n, r)| r.as_ref().err().map(|e| format!("{n}: {e}"))).collect();
+                let note = if failed.is_empty() {
+                    "Removed from every agent. Code Alert's own settings and backups are still in ~/.code-alert; delete that folder too if you are removing the app.".to_string()
+                } else {
+                    format!("Some could not be removed: {}", failed.join("; "))
+                };
+                self.notes.insert("*".to_string(), note);
+                self.save_settings();
+                self.refresh_statuses(now);
+            }
+            Act::TestSound { name } => {
+                if let Some(file) = sound_file(&name) {
+                    self.play.push(PlaySound { path: file.display().to_string(), volume: self.settings.volume.clamp(0.0, 1.0) });
+                }
+            }
+            Act::ShowSamples => {
+                self.store.show_samples(demo_store(now));
+                self.open = true;
+                self.opened = Opened::Manual;
+                self.pin_until = Some(now + Duration::from_secs(8));
+                self.left_since = None;
+            }
+            Act::ClearSamples => self.store.clear_samples(),
+        }
+    }
+
+    fn housekeeping(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_sweep) >= SWEEP {
+            self.last_sweep = now;
+            self.store.sweep(&self.settings, now);
+            // A second nudge for things that have been waiting a long time.
+            if self.settings.reminder_minutes > 0 {
+                let limit = Duration::from_secs(self.settings.reminder_minutes as u64 * 60);
+                let mut remind = false;
+                for s in &mut self.store.sessions {
+                    if let Some(p) = s.pending.as_mut() {
+                        if !p.reminded && now.saturating_duration_since(p.since) >= limit {
+                            p.reminded = true;
+                            remind = true;
+                        }
+                    }
+                }
+                if remind {
+                    self.sound("reminder");
+                }
+            }
+        }
+        let busy = self.store.sessions.iter().any(|s| s.phase.working() || s.phase.needs_person());
+        if busy {
+            self.quiet_since = None;
+        } else if self.quiet_since.is_none() {
+            self.quiet_since = Some(now);
+        }
+        if self.live {
+            self.check_hooks(now);
+        }
+    }
+
+    fn hidden(&self, now: Instant) -> bool {
+        self.settings.hide_when_idle && !self.open && self.quiet_since.map(|t| now.saturating_duration_since(t) >= IDLE_HIDE).unwrap_or(false)
+    }
+
+    fn has_content(&self) -> bool {
+        !self.store.sessions.is_empty() || !self.settings.onboarded
+    }
+
+    /// Records which cards the front end found on screen, and marks their text as read where it can all be seen.
+    fn report(&mut self, seen: Vec<Seen>, now: Instant) {
+        let mut placed = vec![];
+        if self.open {
+            for one in seen {
+                let Some(p) = self.pending_mut(&one.req) else { continue };
+                // Text that fits, or a box scrolled to its end, counts as read only while on screen.
+                if one.readable {
+                    p.read = true;
+                }
+                placed.push((one.req.to_ref(), p.ask, [one.x, one.y]));
+            }
+        }
+        self.watch.report_placed(placed, now);
+    }
+
+    /// Opens on hover and closes when the pointer has left, as the preferences say.
+    fn follow_pointer(&mut self, pointer_in: bool, typing: bool, now: Instant) {
+        if !self.open {
+            if pointer_in && !self.hidden(now) && self.settings.expand_on_hover && self.has_content() {
+                let since = *self.hover_since.get_or_insert(now);
+                if now.saturating_duration_since(since).as_secs_f32() >= self.settings.hover_delay {
+                    self.open = true;
+                    self.opened = Opened::Hover;
+                    self.left_since = None;
+                    self.hover_since = None;
+                }
+            } else {
+                self.hover_since = None;
+            }
+            return;
+        }
+        self.hover_since = None;
+        if pointer_in {
+            self.left_since = None;
+            return;
+        }
+        let since = *self.left_since.get_or_insert(now);
+        let away = now.saturating_duration_since(since) >= LEAVE_GRACE;
+        let pinned = self.pin_until.map(|t| now < t).unwrap_or(false);
+        let waiting = self.store.sessions.iter().any(|s| s.pending.is_some());
+        let close = away
+            && !pinned
+            && !typing
+            && match self.opened {
+                Opened::Attention => !waiting || self.attention_dismissed,
+                Opened::Done => true,
+                Opened::Hover | Opened::Manual => self.settings.collapse_on_leave,
+            };
+        if close {
+            self.open = false;
+            self.pin_until = None;
+        }
+    }
+
+    /// Takes in what happened since the last call and says what should be on screen now.
+    pub fn update(&mut self, input: Input, now: Instant) -> Snapshot {
+        if let Some(screen) = input.screen {
+            self.screen = screen;
+        }
+        self.front_app = input.front_app;
+        self.still = input.still;
+        let was_open = self.open;
+        self.pump(now);
+        // The cards are judged by where the person saw them when they clicked.
+        self.report(input.on_screen, now);
+        for a in input.actions {
+            self.act(a, now);
+        }
+        self.housekeeping(now);
+        self.follow_pointer(input.pointer_in, input.typing, now);
+        // A panel the person opened, or put the pointer in, has been looked at. One that opened by
+        // itself and closed again has not: nobody may have been there.
+        if self.open && (input.pointer_in || matches!(self.opened, Opened::Hover | Opened::Manual)) {
+            self.looked = true;
+        }
+        if !self.open {
+            // Work that finished or failed stays marked while the list is open, so it can be told from
+            // the rest, and counts as seen once the person closes it.
+            if was_open && self.looked {
+                self.store.sessions.iter_mut().filter(|s| matches!(s.phase, Phase::Done | Phase::Failed)).for_each(|s| s.unread = false);
+            }
+            self.looked = false;
+            self.watch.report_placed(vec![], now);
+        }
+        if self.flash.as_ref().map(|(_, at)| now.saturating_duration_since(*at) >= FLASH).unwrap_or(false) {
+            self.flash = None;
+        }
+        self.snapshot(now)
+    }
+
+    fn next_wake(&self, now: Instant) -> Option<Duration> {
+        let mut wake: Option<Duration> = None;
+        let mut at = |d: Duration| wake = Some(wake.map_or(d, |w| w.min(d)));
+        if let Some(h) = self.hover_since {
+            at(remaining(h + seconds(self.settings.hover_delay), now));
+        }
+        if self.open {
+            at(OPEN_TICK);
+            if let Some(l) = self.left_since {
+                if now.saturating_duration_since(l) < LEAVE_GRACE {
+                    at(remaining(l + LEAVE_GRACE, now));
+                }
+            }
+            if let Some(p) = self.pin_until.filter(|p| *p > now) {
+                at(remaining(p, now));
+            }
+        } else if !self.store.sessions.is_empty() {
+            at(CLOSED_TICK);
+        }
+        if let Some((_, t)) = &self.flash {
+            at(remaining(*t + FLASH, now));
+        }
+        if self.live {
+            at(remaining(self.last_hook_check.unwrap_or(now) + HOOK_CHECK, now));
+        }
+        if self.settings.hide_when_idle && !self.open {
+            if let Some(q) = self.quiet_since.filter(|q| now.saturating_duration_since(*q) < IDLE_HIDE) {
+                at(remaining(q + IDLE_HIDE, now));
+            }
+        }
+        wake
+    }
+
+    // ------------------------------------------------------------------
+    // What is on screen
+    // ------------------------------------------------------------------
+
+    fn secs(&self, since: Instant, now: Instant) -> f32 {
+        if self.still {
+            wave::SETTLED
+        } else {
+            now.saturating_duration_since(since).as_secs_f32()
+        }
+    }
+
+    fn wave_of(&self, s: &Session, now: Instant) -> Wave {
+        Wave {
+            phase: wave::phase_code(s.phase),
+            since: self.secs(s.phase_since, now),
+            long: s.long_finish,
+            unread: s.unread,
+            kids: vec![],
+            tint: self.tint_of(s),
+            stalled: self.stalled(s, now).is_some(),
+        }
+    }
+
+    /// How long a working session has said nothing, once that is longer than the person allows.
+    fn stalled(&self, s: &Session, now: Instant) -> Option<Duration> {
+        s.stalled(Duration::from_secs(self.settings.stall_minutes as u64 * 60), now)
+    }
+
+    /// Wants a look: waiting, failed, finished and not seen, or making no progress.
+    fn wants_a_look(&self, s: &Session, now: Instant) -> bool {
+        s.phase.needs_person() || (matches!(s.phase, Phase::Failed | Phase::Done) && s.unread) || self.stalled(s, now).is_some()
+    }
+
+    /// The closed pill: one session is named with what it is doing; several get a mark each, with
+    /// the one that wants a look named, or a count when none or more than one does.
+    fn pill(&self, now: Instant) -> Option<Pill> {
+        let store = &self.store;
+        let order = store.ordered();
+        let first = &store.sessions[*order.first()?];
+        let named = |s: &Session, text: String, verb: &str, verb_color: Rgb| {
+            let (_, badge, badge_color) = agents::display(&s.source);
+            PillName { agent: s.source.clone(), badge, badge_color, text, verb: verb.to_string(), verb_color }
+        };
+        if order.len() == 1 {
+            let (status, status_color) = match (self.stalled(first, now), first.phase) {
+                (Some(quiet), _) => (format!("No progress {}", present::ago(quiet.as_secs())), NEED),
+                (None, Phase::Tool) => (first.verb.clone(), phase_color(first.phase)),
+                (None, _) => (first.status_text(), phase_color(first.phase)),
+            };
+            let wave = Wave { kids: self.kids_of(first, now), ..self.wave_of(first, now) };
+            return Some(Pill {
+                name: Some(named(first, first.display_title(), "", DIM)),
+                words: String::new(),
+                words_color: DIM,
+                marks: vec![Mark { wave, more: 0 }],
+                status,
+                status_color,
+            });
+        }
+        let look: Vec<bool> = order.iter().map(|&i| self.wants_a_look(&store.sessions[i], now)).collect();
+        let (alone, shared) = share_marks(&look, PILL_MARKS);
+        let mut marks: Vec<Mark> = alone.iter().map(|&at| Mark { wave: self.wave_of(&store.sessions[order[at]], now), more: 0 }).collect();
+        if !shared.is_empty() {
+            // One grey wave for the rest: a working one if there is any, so the mark moves while they do.
+            let rest: Vec<usize> = shared.iter().map(|&at| order[at]).collect();
+            let shown = rest.iter().copied().find(|&i| store.sessions[i].phase.working()).unwrap_or(rest[0]);
+            let wave = Wave { tint: DIM, stalled: false, ..self.wave_of(&store.sessions[shown], now) };
+            marks.push(Mark { wave, more: rest.len() });
+        }
+        let count = |f: &dyn Fn(&Session) -> bool| store.sessions.iter().filter(|s| f(s)).count();
+        let waiting = store.waiting_count();
+        let failed = count(&|s| s.phase == Phase::Failed && s.unread);
+        let stalled = count(&|s| self.stalled(s, now).is_some());
+        let working = store.working_count();
+        let done = count(&|s| s.phase == Phase::Done && s.unread);
+        let (words, words_color) = if waiting > 0 {
+            (format!("{waiting} need{} you", if waiting == 1 { "s" } else { "" }), NEED)
+        } else if failed > 0 {
+            (format!("{failed} failed"), CORAL)
+        } else if stalled > 0 {
+            (format!("{stalled} stalled"), NEED)
+        } else if working > 0 {
+            (format!("{working} working"), TEXT)
+        } else if done > 0 {
+            (format!("{done} done"), DONE)
+        } else {
+            (format!("{} idle", store.sessions.len()), DIM)
+        };
+        // Exactly one wants a look: it is named, with why.
+        let wanting: Vec<usize> = (0..order.len()).filter(|&at| look[at]).collect();
+        let name = (wanting.len() == 1).then(|| {
+            let s = &store.sessions[order[wanting[0]]];
+            let (verb, color) = match s.phase {
+                _ if self.stalled(s, now).is_some() => ("stalled", NEED),
+                Phase::Failed => ("failed", CORAL),
+                Phase::Done => ("done", DONE),
+                _ => ("asks", NEED),
+            };
+            named(s, if s.project.is_empty() { s.display_title() } else { s.project.clone() }, verb, color)
+        });
+        Some(Pill { name, words, words_color, marks, status: String::new(), status_color: DIM })
+    }
+
+    fn tint_of(&self, s: &Session) -> Rgb {
+        TINTS[self.tints.get(&s.key).map(|(slot, _)| *slot).unwrap_or(0) % TINTS.len()]
+    }
+
+    /// Gives every listed session a working colour: the one it had, or else a new one.
+    fn assign_tints(&mut self) {
+        let listed: Vec<&String> = self.store.sessions.iter().map(|s| &s.key).collect();
+        self.tints.retain(|key, _| listed.contains(&key));
+        for key in listed {
+            if !self.tints.contains_key(key) {
+                let held: Vec<(usize, u64)> = self.tints.values().copied().collect();
+                self.tint_turn += 1;
+                self.tints.insert(key.clone(), (next_tint(&held, TINTS.len()), self.tint_turn));
+            }
+        }
+    }
+
+    /// The subagents beside the wave in the pill: running ones split off, and ones that just finished come back.
+    fn kids_of(&self, s: &Session, now: Instant) -> Vec<[f32; 2]> {
+        let secs = |at: Instant| now.saturating_duration_since(at).as_secs_f32();
+        if self.still {
+            return s.subagents.iter().take(2).map(|_| [wave::SETTLED, -1.0]).collect();
+        }
+        let running = s.subagents.iter().map(|a| [secs(a.started), -1.0]);
+        let back = s.finished.iter().filter_map(|a| a.ended).filter(|e| secs(*e) < 0.5).map(|e| [wave::SETTLED, secs(e)]);
+        running.chain(back).take(2).collect()
+    }
+
+    fn pill_size(&self, hidden: bool) -> (f32, f32, f32) {
+        let s = &self.settings;
+        let notch = if self.screen.notch_w > 0.0 { self.screen.notch_w + s.notch_width_adjust } else { 0.0 };
+        let h = (self.screen.bar_h + s.notch_height_adjust).max(22.0);
+        let middle = if notch > 0.0 { notch } else { NO_NOTCH_GAP };
+        if hidden {
+            return (notch, h, middle);
+        }
+        if self.store.sessions.is_empty() {
+            // Nothing running: on a notch screen the pill is exactly the notch (invisible); otherwise a small tab.
+            return (if notch > 0.0 { notch } else { 58.0 }, h, middle);
+        }
+        (middle + PILL_SIDE * 2.0, h, middle)
+    }
+
+    fn tags(&self, s: &Session) -> Vec<Tag> {
+        let plain = |text: String| Tag { text, color: DIM, plain: true };
+        let mut out = vec![];
+        if s.sample {
+            out.push(plain("Sample".to_string()));
+        }
+        // With the subagent box switched off, the number running is still worth a tag.
+        if !self.settings.show_subagents && !s.subagents.is_empty() {
+            out.push(Tag { text: count_subagents(s.subagents.len()), color: WORK, plain: false });
+        }
+        if self.settings.show_model && !s.model.is_empty() {
+            out.push(plain(one_line(&s.model, 24)));
+        }
+        let agent = agent_name(&s.source);
+        let host = jump::host_name(&s.ctx);
+        // An editor with its own agent would only say its name twice.
+        let host = if host == agent { String::new() } else { host };
+        out.push(Tag { text: agent, color: agents::display(&s.source).2, plain: false });
+        if !host.is_empty() {
+            out.push(plain(host));
+        }
+        out
+    }
+
+    fn subs_of(&self, s: &Session, now: Instant) -> Option<Subs> {
+        if !self.settings.show_subagents || (s.subagents.is_empty() && s.finished.is_empty()) {
+            return None;
+        }
+        let (running, finished) = subagent_split(s.subagents.len(), s.finished.len());
+        let who = agent_name(&s.source);
+        let latest = &s.finished[s.finished.len() - finished..];
+        let rows = s
+            .subagents
+            .iter()
+            .take(running)
+            .chain(latest)
+            .map(|a| {
+                let waiting = s.subagent_waiting(&a.id);
+                let over = a.ended.is_some();
+                let phase = match (over, waiting) {
+                    (true, _) => Phase::Done,
+                    (_, true) => Phase::Attention,
+                    _ => Phase::Tool,
+                };
+                let secs = a.ended.unwrap_or(now).saturating_duration_since(a.started).as_secs();
+                let word = if over {
+                    "Done"
+                } else if waiting {
+                    "Waiting"
+                } else {
+                    "Working"
+                };
+                SubRow {
+                    name: a.name(),
+                    state: format!("{word} · {}", present::elapsed(secs)),
+                    who: who.clone(),
+                    over,
+                    waiting,
+                    activity: (!over).then(|| a.activity(waiting)),
+                    wave: Wave { phase: wave::phase_code(phase), since: self.secs(a.ended.unwrap_or(a.started), now), long: false, unread: true, kids: vec![], tint: self.tint_of(s), stalled: false },
+                }
+            })
+            .collect();
+        let more: Vec<String> = [(s.subagents.len() - running, "running"), (s.finished.len() - finished, "done")]
+            .iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, word)| format!("{n} more {word}"))
+            .collect();
+        Some(Subs {
+            count: s.subagents.len() + s.finished.len(),
+            dark: s.phase.needs_person(),
+            rows,
+            more: (!more.is_empty()).then(|| more.join(", ")),
+            summary: [(s.subagents.len(), "running"), (s.finished.len(), "done")]
+                .iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, word)| format!("{n} {word}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        })
+    }
+
+    fn pending_of(&self, s: &Session, p: &Pending) -> PendingView {
+        let agent = agents::display(&s.source).0;
+        let heading = match p.ask {
+            Ask::Approval => {
+                let who = if p.from.is_empty() { agent.clone() } else { format!("Subagent “{}”", p.from) };
+                format!("{who} wants to {}", request_phrase(&p.tool))
+            }
+            Ask::Plan => format!("{agent} has a plan and is waiting for your go-ahead"),
+            Ask::Question => format!("{agent} asks"),
+        };
+        PendingView {
+            req: ReqId::of(&RequestRef::of(s, p)),
+            ask: match p.ask {
+                Ask::Approval => "approval",
+                Ask::Question => "question",
+                Ask::Plan => "plan",
+            },
+            agent,
+            heading,
+            detail: p.detail.clone(),
+            too_large: p.too_large,
+            not_shown: p.not_shown,
+            cut_note: if p.cut { CUT_NOTE } else { "" },
+            read: p.read,
+            can_always: p.can_always,
+            suggestions: p
+                .suggestions
+                .iter()
+                .map(|x| SuggestionView {
+                    words: suggestion_words(&x.entry),
+                    saved: x.entry.get("destination").and_then(|d| d.as_str()).and_then(save_words).map(str::to_string),
+                    kind: match x.kind {
+                        SuggestionKind::Narrow => "narrow",
+                        SuggestionKind::Broad => "broad",
+                        SuggestionKind::NotSendable => "not_sendable",
+                    },
+                    ticked: x.ticked,
+                })
+                .collect(),
+            questions: p
+                .questions
+                .iter()
+                .map(|q| QuestionView {
+                    text: q.text.clone(),
+                    header: q.header.clone(),
+                    multi: q.multi,
+                    choices: q.choices.iter().map(|c| ChoiceView { label: c.label.clone(), description: c.description.clone() }).collect(),
+                })
+                .collect(),
+            plan: p.plan.clone(),
+            queued: s.queued(),
+        }
+    }
+
+    fn card_of(&self, s: &Session, first: bool, now: Instant) -> Card {
+        let settings = &self.settings;
+        let full = gets_full_card(s, first, now);
+        let name = s.display_title();
+        // Without a name of its own the session already goes by its project.
+        let with_project = settings.show_project && !s.project.is_empty() && name != s.project;
+        let unread_done = s.phase == Phase::Done && s.unread;
+        let stalled = self.stalled(s, now);
+        let mut tags = self.tags(s);
+        if let Some(quiet) = stalled {
+            tags.insert(0, Tag { text: format!("No progress {}", present::ago(quiet.as_secs())), color: NEED, plain: false });
+        }
+
+        // What it says under its title: the person's last prompt, and the last reply or what is going on.
+        let prompt = one_line(&s.last_prompt, 160);
+        let has_prompt = !prompt.is_empty() && one_line(&s.last_prompt, 70) != name;
+        // A request says what it needs in its own words right below.
+        let line = if s.pending.is_some() {
+            None
+        } else {
+            let reply = if matches!(s.phase, Phase::Done | Phase::Subagents) { plain_reply(&s.message) } else { String::new() };
+            let (text, color) = match s.phase {
+                _ if !reply.is_empty() => (reply, DIM),
+                Phase::Thinking => ("Working…".to_string(), FAINT),
+                Phase::Tool | Phase::Subagents | Phase::Compacting | Phase::Ready => (s.phase_text(), FAINT),
+                Phase::Done if settings.click_to_jump => ("Done — click to jump".to_string(), DONE),
+                _ => (s.phase_text(), phase_color(s.phase)),
+            };
+            let color = if stalled.is_some() { NEED } else { color };
+            // With no prompt to show above it, a reply may use that room.
+            Some(Line { text, color, rows: if has_prompt { 1 } else { 3 } })
+        };
+        let tip = (s.phase == Phase::Done && !s.message.is_empty())
+            .then(|| s.message.lines().filter(|l| !l.trim().is_empty()).take(4).map(|l| one_line(l, 90)).collect::<Vec<_>>().join("\n"));
+
+        Card {
+            id: SesId::of(s),
+            full,
+            needs: s.phase.needs_person(),
+            wave: self.wave_of(s, now),
+            project: with_project.then(|| s.project.clone()),
+            worktree: (with_project && !s.worktree.is_empty()).then(|| one_line(&s.worktree, 28)),
+            name,
+            tags,
+            age: (!unread_done).then(|| present::ago(now.saturating_duration_since(s.updated).as_secs())),
+            prompt: (full && has_prompt).then_some(prompt),
+            line: if full { line } else { None },
+            tip,
+            subs: if full { self.subs_of(s, now) } else { None },
+            pending: s.pending.as_ref().map(|p| self.pending_of(s, p)),
+            attention: s.pending.is_none() && s.phase == Phase::Attention,
+        }
+    }
+
+    fn agents_view(&self) -> AgentsView {
+        let found = AGENTS
+            .iter()
+            .filter_map(|spec| {
+                let status = self.statuses.get(spec.id)?;
+                let (word, detail) = match status {
+                    Status::NotDetected => return None,
+                    Status::Missing => ("missing", None),
+                    Status::Installed => ("installed", None),
+                    Status::Partial(missing) => ("partial", Some(format!("Missing or out of date: {}", missing.join(", ")))),
+                    Status::Broken(why) => ("broken", Some(why.clone())),
+                };
+                Some(AgentRow {
+                    id: spec.id.to_string(),
+                    name: spec.name.to_string(),
+                    badge: spec.badge.to_string(),
+                    color: spec.color,
+                    status: word,
+                    detail,
+                    file: paths::tilde(&self.home, &self.home.join(spec.target)),
+                    can: match spec.answers {
+                        Answers::Full => "status, approvals, questions and plans",
+                        Answers::AllowDeny => "status; allow / deny when switched on below",
+                        Answers::WatchOnly => "status and alerts",
+                    },
+                    checked: spec.checked,
+                    note: self.notes.get(spec.id).cloned(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let absent = AGENTS.iter().filter(|a| !found.iter().any(|f| f.id == a.id)).map(|a| a.name.to_string()).collect();
+        let home = &self.home;
+        AgentsView {
+            found,
+            absent,
+            not_yet: NOT_YET.iter().map(|s| s.to_string()).collect(),
+            note: self.notes.get("*").cloned(),
+            launcher: paths::tilde(home, &paths::launcher_path(home)),
+            files: vec![
+                ("Preferences".to_string(), paths::tilde(home, &paths::settings_path(home))),
+                ("Helper that agents call".to_string(), paths::tilde(home, &paths::launcher_path(home))),
+                ("Backups of agent settings".to_string(), paths::tilde(home, &paths::backups_dir(home))),
+            ],
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            sound_moments: SOUND_MOMENTS.iter().map(|(k, n, h)| (k.to_string(), n.to_string(), h.to_string())).collect(),
+            own_sounds: OWN_SOUNDS.iter().map(|(n, ..)| n.to_string()).collect(),
+            system_sounds: SYSTEM_SOUNDS.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn snapshot(&mut self, now: Instant) -> Snapshot {
+        self.assign_tints();
+        let hidden = self.hidden(now);
+        let pill = self.pill(now);
+        let (pill_w, pill_h, middle_w) = self.pill_size(hidden);
+        let store = &self.store;
+        let waiting = store.waiting_count();
+        let working = store.working_count();
+        let stalled = store.sessions.iter().filter(|s| self.stalled(s, now).is_some()).count();
+        let summary = if store.sessions.is_empty() {
+            "Code Alert".to_string()
+        } else if waiting > 0 {
+            format!("{waiting} waiting for you")
+        } else if stalled > 0 {
+            format!("{working} working · {stalled} stalled")
+        } else if working > 0 {
+            format!("{working} working")
+        } else {
+            format!("{} session{}", store.sessions.len(), if store.sessions.len() == 1 { "" } else { "s" })
+        };
+        let unconnected: Vec<String> =
+            if self.live { AGENTS.iter().filter(|a| self.statuses.get(a.id) == Some(&Status::Missing)).map(|a| a.name.to_string()).collect() } else { vec![] };
+        let offer = !unconnected.is_empty() && !self.settings.onboarded;
+        let empty = (store.sessions.is_empty() || offer).then(|| Empty { connect: offer, found: unconnected });
+        let sessions = store.ordered().into_iter().enumerate().map(|(place, i)| self.card_of(&store.sessions[i], place == 0, now)).collect();
+        let approval_waiting = store.sessions.iter().any(|s| s.pending.as_ref().map(|p| p.ask != Ask::Question).unwrap_or(false));
+        Snapshot {
+            live: self.live,
+            open: self.open,
+            hidden,
+            has_content: self.has_content(),
+            still: self.still,
+            pill_w,
+            pill_h,
+            middle_w,
+            has_notch: self.screen.notch_w > 0.0,
+            summary,
+            summary_need: waiting > 0 || stalled > 0,
+            pill,
+            empty,
+            sessions,
+            flash: self.flash.as_ref().map(|(r, _)| ReqId::of(r)),
+            hotkeys_base: self.live && self.settings.shortcuts_on,
+            // Allow / deny are only claimed while a request is waiting, so they stay free for other apps the rest of the time.
+            hotkeys_answer: self.live && self.settings.shortcuts_on && approval_waiting,
+            sounds: std::mem::take(&mut self.play),
+            next_wake_ms: self.next_wake(now).map(|d| d.as_millis() as u64),
+            quit: self.quit,
+            show_settings: std::mem::take(&mut self.show_settings),
+            settings: self.settings.clone(),
+            agents: self.agents_view(),
+        }
+    }
+}
+
+/// Which sessions get a mark of their own in the pill and which share one, as places in the list.
+/// `look` says, in the order they are listed, which sessions want a look. Up to `most` sessions each
+/// get a mark. With more, only those that want a look do, the first `most - 1` of them, and all the
+/// others share the last mark.
+fn share_marks(look: &[bool], most: usize) -> (Vec<usize>, Vec<usize>) {
+    if look.len() <= most {
+        return ((0..look.len()).collect(), vec![]);
+    }
+    let alone: Vec<usize> = (0..look.len()).filter(|&i| look[i]).take(most.saturating_sub(1)).collect();
+    let shared = (0..look.len()).filter(|i| !alone.contains(i)).collect();
+    (alone, shared)
+}
+
+/// The colour for a new session, given the colours held now as (colour, when it was handed out).
+/// A colour nobody holds comes first, the lowest of them. With every colour taken, sessions must
+/// share: it is the least shared colour, and among those the one handed out longest ago, so the
+/// two sessions that match are as far apart in age as can be.
+fn next_tint(held: &[(usize, u64)], colours: usize) -> usize {
+    (0..colours)
+        .min_by_key(|c| {
+            let holders = held.iter().filter(|(slot, _)| slot == c);
+            (holders.clone().count(), holders.map(|(_, turn)| *turn).max().unwrap_or(0))
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Envelope;
+    use serde_json::json;
+
+    fn engine(store: Store, now: Instant) -> Engine {
+        let settings = Settings { onboarded: true, ..Default::default() };
+        Engine::with(false, PathBuf::from("/nonexistent-code-alert-home"), settings, store, None, now)
+    }
+
+    fn approval(store: &mut Store, session: &str, conn: u64, command: &str, now: Instant) {
+        let payload = json!({"session_id": session, "tool_name": "Bash", "tool_input": {"command": command}});
+        let env = Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx: Default::default(), wait: true };
+        store.apply(&env, conn, &Settings::default(), now);
+    }
+
+    fn input(pointer_in: bool) -> Input {
+        Input { pointer_in, ..Default::default() }
+    }
+
+    fn req(e: &Engine) -> ReqId {
+        let s = &e.store.sessions[0];
+        ReqId::of(&RequestRef::of(s, s.pending.as_ref().unwrap()))
+    }
+
+    #[test]
+    fn the_panel_opens_after_the_pointer_rests_and_closes_after_it_leaves() {
+        let t0 = Instant::now();
+        let mut e = engine(demo_store_calm(t0), t0);
+        let snap = e.update(input(true), t0);
+        assert!(!snap.open, "not before the rest time");
+        assert!(snap.next_wake_ms.unwrap() <= 150, "asks to be called when the rest time is over");
+        let snap = e.update(input(true), t0 + Duration::from_millis(160));
+        assert!(snap.open);
+        // The pointer leaves: a short grace, then it closes.
+        let t1 = t0 + Duration::from_secs(1);
+        let snap = e.update(input(false), t1);
+        assert!(snap.open);
+        assert!(snap.next_wake_ms.unwrap() <= 350);
+        assert!(!e.update(input(false), t1 + Duration::from_millis(360)).open);
+    }
+
+    #[test]
+    fn it_stays_open_while_typing_and_while_a_request_waits() {
+        let t0 = Instant::now();
+        let mut e = engine(demo_store_calm(t0), t0);
+        e.update(Input { actions: vec![Act::Toggle], pointer_in: true, ..Default::default() }, t0);
+        let later = t0 + Duration::from_secs(10);
+        e.update(input(false), later);
+        let typing = Input { typing: true, ..Default::default() };
+        assert!(e.update(typing, later + Duration::from_secs(1)).open, "a text box has the keyboard");
+        assert!(!e.update(input(false), later + Duration::from_secs(2)).open);
+
+        // Opened because someone is needed: stays until that is settled or dismissed.
+        let mut store = Store::default();
+        approval(&mut store, "s", 1, "ls", t0);
+        let mut e = engine(store, t0);
+        e.reveal(Opened::Attention, "claude:s", t0);
+        assert!(e.update(input(false), t0 + Duration::from_secs(30)).open);
+        e.update(Input { actions: vec![Act::Escape], ..Default::default() }, t0 + Duration::from_secs(31));
+        assert!(!e.open);
+    }
+
+    #[test]
+    fn an_allow_needs_its_card_on_screen_and_still_for_a_second() {
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        approval(&mut store, "s", 1, "ls", t0);
+        let mut e = engine(store, t0);
+        e.force_open(true, t0);
+        let r = req(&e);
+        let seen = |readable| vec![Seen { req: r.clone(), x: 10.0, y: 80.0, readable }];
+
+        // Never reported on screen: nothing happens, not even a flash.
+        let snap = e.update(Input { actions: vec![Act::Allow { req: r.clone() }], ..Default::default() }, t0);
+        assert!(snap.sessions[0].pending.is_some() && snap.flash.is_none());
+
+        // On screen but only just: the card flashes and the request stays.
+        let snap = e.update(Input { on_screen: seen(true), actions: vec![Act::Allow { req: r.clone() }], ..Default::default() }, t0 + Duration::from_millis(100));
+        assert_eq!(snap.flash, Some(r.clone()));
+        assert!(snap.sessions[0].pending.as_ref().unwrap().read);
+
+        // The flash ends by itself.
+        let snap = e.update(Input { on_screen: seen(true), ..Default::default() }, t0 + Duration::from_millis(700));
+        assert!(snap.flash.is_none());
+
+        // A second later, in the same place, it counts.
+        let snap = e.update(Input { on_screen: seen(true), actions: vec![Act::Allow { req: r.clone() }], ..Default::default() }, t0 + Duration::from_millis(1200));
+        assert!(snap.sessions[0].pending.is_none());
+    }
+
+    #[test]
+    fn text_not_yet_read_holds_an_allow_but_never_a_deny() {
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        approval(&mut store, "s", 1, "ls", t0);
+        let mut e = engine(store, t0);
+        e.force_open(true, t0);
+        let r = req(&e);
+        let seen = vec![Seen { req: r.clone(), x: 10.0, y: 80.0, readable: false }];
+        e.update(Input { on_screen: seen.clone(), ..Default::default() }, t0);
+        let late = t0 + Duration::from_secs(3);
+        let snap = e.update(Input { on_screen: seen.clone(), actions: vec![Act::Allow { req: r.clone() }], ..Default::default() }, late);
+        assert!(snap.sessions[0].pending.is_some(), "not scrolled to the end yet");
+        assert_eq!(snap.flash, Some(r.clone()));
+        let snap = e.update(Input { on_screen: seen, actions: vec![Act::Deny { req: r, note: String::new() }], ..Default::default() }, late);
+        assert!(snap.sessions[0].pending.is_none());
+    }
+
+    #[test]
+    fn a_closed_panel_has_no_card_on_screen() {
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        approval(&mut store, "s", 1, "ls", t0);
+        let mut e = engine(store, t0);
+        let r = req(&e);
+        let seen = vec![Seen { req: r.clone(), x: 10.0, y: 80.0, readable: true }];
+        e.update(Input { on_screen: seen.clone(), ..Default::default() }, t0);
+        let snap = e.update(Input { on_screen: seen, actions: vec![Act::Allow { req: r }], ..Default::default() }, t0 + Duration::from_secs(5));
+        assert!(snap.sessions[0].pending.is_some());
+        assert!(!snap.sessions[0].pending.as_ref().unwrap().read, "nothing is read through a closed panel");
+    }
+
+    #[test]
+    fn an_answer_for_a_request_that_left_its_card_does_nothing() {
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        approval(&mut store, "s", 1, "ls", t0);
+        approval(&mut store, "s", 2, "rm -rf build", t0);
+        let mut e = engine(store, t0);
+        e.force_open(true, t0);
+        let first = req(&e);
+        let stale = ReqId { conn: 2, ..first.clone() };
+        let seen = vec![Seen { req: stale.clone(), x: 10.0, y: 80.0, readable: true }];
+        e.update(Input { on_screen: seen.clone(), ..Default::default() }, t0);
+        let snap = e.update(Input { on_screen: seen, actions: vec![Act::Allow { req: stale }], ..Default::default() }, t0 + Duration::from_secs(5));
+        assert_eq!(snap.sessions[0].pending.as_ref().unwrap().req, first);
+        assert_eq!(snap.sessions[0].pending.as_ref().unwrap().queued, 1);
+    }
+
+    #[test]
+    fn answers_and_ticks_must_match_the_request() {
+        let t0 = Instant::now();
+        let mut e = engine(demo_store_asks(t0), t0);
+        e.force_open(true, t0);
+        let snap = e.update(Input::default(), t0);
+        let card = snap.sessions.iter().find(|c| c.pending.as_ref().map(|p| p.ask == "question").unwrap_or(false)).expect("a question in the demo");
+        let p = card.pending.as_ref().unwrap();
+        // Too few answers: ignored.
+        let snap = e.update(Input { actions: vec![Act::Answer { req: p.req.clone(), picked: vec![], typed: vec![] }], ..Default::default() }, t0);
+        assert!(snap.sessions.iter().any(|c| c.pending.as_ref().map(|x| x.req == p.req).unwrap_or(false)));
+        let n = p.questions.len();
+        let snap = e.update(
+            Input { actions: vec![Act::Answer { req: p.req.clone(), picked: vec![vec![0]; n], typed: vec![String::new(); n] }], ..Default::default() },
+            t0,
+        );
+        assert!(!snap.sessions.iter().any(|c| c.pending.as_ref().map(|x| x.req == p.req).unwrap_or(false)));
+    }
+
+    fn prompt(store: &mut Store, session: &str, now: Instant) {
+        let payload = json!({"session_id": session, "prompt": "do the thing"});
+        let env = Envelope { v: 1, source: "claude".into(), event: "UserPromptSubmit".into(), payload, ctx: Default::default(), wait: false };
+        store.apply(&env, 0, &Settings::default(), now);
+    }
+
+    #[test]
+    fn a_working_session_that_says_nothing_is_marked_after_the_time_the_person_set() {
+        let t0 = Instant::now();
+        let min = |m: u64| t0 + Duration::from_secs(m * 60);
+        let mut store = Store::default();
+        prompt(&mut store, "a", t0);
+        let mut e = engine(store, t0);
+        // Five minutes is what it starts with.
+        let snap = e.update(Input::default(), min(4));
+        assert!(!snap.sessions[0].wave.stalled && !snap.summary.contains("stalled"));
+        let snap = e.update(Input::default(), min(6));
+        let card = &snap.sessions[0];
+        let pill = snap.pill.as_ref().unwrap();
+        assert!(card.wave.stalled && pill.marks[0].wave.stalled);
+        assert_eq!(card.tags[0].text, "No progress 6m");
+        assert_eq!((snap.summary.as_str(), snap.summary_need), ("1 working · 1 stalled", true));
+        assert_eq!((pill.status.as_str(), pill.status_color), ("No progress 6m", NEED));
+        // The person can wait longer, or switch it off.
+        e.settings.stall_minutes = 10;
+        assert!(!e.update(Input::default(), min(6)).sessions[0].wave.stalled);
+        assert!(e.update(Input::default(), min(11)).sessions[0].wave.stalled);
+        e.settings.stall_minutes = 0;
+        assert!(!e.update(Input::default(), min(60)).sessions[0].wave.stalled);
+        // Anything heard from it clears the mark.
+        e.settings.stall_minutes = 5;
+        prompt(&mut e.store, "a", min(61));
+        assert!(!e.update(Input::default(), min(62)).sessions[0].wave.stalled);
+        // One that waits for the person is not stalled, however long that takes.
+        approval(&mut e.store, "a", 3, "ls", min(62));
+        let snap = e.update(Input::default(), min(90));
+        assert!(!snap.sessions[0].wave.stalled && !snap.pill.unwrap().status.contains("progress"));
+    }
+
+    #[test]
+    fn with_more_sessions_than_marks_the_ones_that_want_a_look_keep_theirs_and_the_rest_share_one() {
+        // Up to five: one each.
+        assert_eq!(share_marks(&[false, true, false], 5), (vec![0, 1, 2], vec![]));
+        assert_eq!(share_marks(&[false; 5], 5), ((0..5).collect(), vec![]));
+        // Ten working: one mark for all of them.
+        assert_eq!(share_marks(&[false; 10], 5), (vec![], (0..10).collect()));
+        // Three of ten want a look.
+        let look = [true, true, true, false, false, false, false, false, false, false];
+        assert_eq!(share_marks(&look, 5), (vec![0, 1, 2], (3..10).collect()));
+        // More want a look than there are marks: four keep theirs, the rest are counted.
+        assert_eq!(share_marks(&[true; 8], 5), (vec![0, 1, 2, 3], (4..8).collect()));
+
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        for i in 0..10 {
+            prompt(&mut store, &format!("s{i}"), t0);
+        }
+        approval(&mut store, "s3", 1, "ls", t0);
+        approval(&mut store, "s7", 2, "ls", t0);
+        let mut e = engine(store, t0);
+        e.update(Input { screen: Some(Screen { notch_w: 180.0, bar_h: 32.0 }), ..Default::default() }, t0);
+        let snap = e.update(Input::default(), t0);
+        let pill = snap.pill.unwrap();
+        assert_eq!(pill.marks.iter().map(|m| m.more).collect::<Vec<_>>(), vec![0, 0, 8]);
+        assert!(pill.marks[0].wave.phase == pill.marks[1].wave.phase && pill.marks[2].wave.tint == DIM);
+        // Two want a look, so neither is named: the left says how many.
+        assert_eq!((pill.name, pill.words.as_str(), pill.words_color), (None, "2 need you", NEED));
+        // The pill is as wide as ever.
+        assert_eq!(snap.pill_w, 180.0 + 2.0 * PILL_SIDE);
+    }
+
+    #[test]
+    fn a_failed_session_is_called_out_until_the_person_has_seen_it() {
+        let t0 = Instant::now();
+        let later = |s: u64| t0 + Duration::from_secs(s);
+        let send = |store: &mut Store, session: &str, event: &str, at: Instant| {
+            let payload = json!({"session_id": session, "cwd": format!("/nowhere/{session}"), "prompt": "go", "error": "rate limited"});
+            let env = Envelope { v: 1, source: "claude".into(), event: event.into(), payload, ctx: Default::default(), wait: false };
+            store.apply(&env, 0, &Settings::default(), at);
+        };
+        let mut store = Store::default();
+        send(&mut store, "a", "UserPromptSubmit", t0);
+        send(&mut store, "b", "UserPromptSubmit", t0);
+        send(&mut store, "b", "StopFailure", t0);
+        let mut e = engine(store, t0);
+        e.settings.expand_when_done = false;
+        let pill = e.update(Input::default(), t0).pill.unwrap();
+        assert_eq!(pill.name.map(|n| (n.text, n.verb)), Some(("b".to_string(), "failed".to_string())));
+        // The person opens the panel and closes it: seen, so the pill goes back to counting work.
+        e.update(Input { actions: vec![Act::Toggle], ..Default::default() }, later(1));
+        let closed = e.update(Input { actions: vec![Act::Toggle], ..Default::default() }, later(2));
+        assert!(!closed.open);
+        let pill = closed.pill.unwrap();
+        assert_eq!((pill.name, pill.words.as_str()), (None, "1 working"));
+        assert_eq!(e.store.sessions.iter().find(|s| s.key == "claude:b").unwrap().phase, Phase::Failed, "still failed, only seen");
+    }
+
+    #[test]
+    fn a_card_whose_request_arrived_cut_says_why_it_cannot_be_answered() {
+        let t0 = Instant::now();
+        let note = |cut: u64| {
+            let payload = json!({"session_id": "p", "tool_name": "ExitPlanMode", "tool_input": {"plan": "1. do it"}});
+            let ctx = crate::proto::BridgeContext { cut, ..Default::default() };
+            let mut store = Store::default();
+            store.apply(&Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx, wait: true }, 7, &Settings::default(), t0);
+            let mut e = engine(store, t0);
+            e.force_open(true, t0);
+            let snap = e.update(Input::default(), t0);
+            snap.sessions[0].pending.as_ref().unwrap().cut_note
+        };
+        assert_eq!(note(0), "");
+        assert_eq!(note(10), CUT_NOTE);
+    }
+
+    #[test]
+    fn deciding_in_the_terminal_goes_there_only_when_the_request_was_handed_back() {
+        let t0 = Instant::now();
+        let mut store = Store::default();
+        approval(&mut store, "s", 7, "ls", t0);
+        let mut e = engine(store, t0);
+        e.force_open(true, t0);
+        let live = req(&e);
+        // A press for a request that is no longer the one on the card does nothing at all.
+        let stale = ReqId { conn: 99, ..live.clone() };
+        let snap = e.update(Input { actions: vec![Act::PassThrough { req: stale }], ..Default::default() }, t0);
+        assert!(snap.open, "a refused press must not close the panel");
+        assert!(e.store.sessions[0].pending.is_some());
+        // The real one hands the request back and closes the panel on the way to the terminal.
+        let snap = e.update(Input { actions: vec![Act::PassThrough { req: live }], ..Default::default() }, t0);
+        assert!(!snap.open);
+        assert!(e.store.sessions[0].pending.is_none());
+    }
+
+    #[test]
+    fn clicking_a_sample_marks_it_seen_and_goes_nowhere() {
+        let t0 = Instant::now();
+        let mut e = engine(demo_store_calm(t0), t0);
+        let s = e.store.sessions.iter_mut().find(|s| s.sample).unwrap();
+        s.unread = true;
+        assert!(!s.ctx.env.is_empty(), "the sample must say where it runs for this check to mean anything");
+        let ses = SesId::of(s);
+        assert!(e.seen_and_place(&ses).is_none(), "a sample has nowhere to go");
+        assert!(!e.store.find(&ses.to_ref()).unwrap().unread);
+        // The same session as a real one does have a place.
+        let s = e.store.sessions.iter_mut().find(|s| s.sample).unwrap();
+        s.sample = false;
+        s.unread = true;
+        let real = SesId::of(s);
+        assert!(e.seen_and_place(&real).is_some());
+        assert!(!e.store.find(&real.to_ref()).unwrap().unread);
+        // A name for a session that is not there goes nowhere either.
+        assert!(e.seen_and_place(&ses).is_none());
+    }
+
+    #[test]
+    fn finished_work_counts_as_seen_once_the_person_has_had_the_panel_open() {
+        let t0 = Instant::now();
+        let later = |s: u64| t0 + Duration::from_secs(s);
+        let finish = |store: &mut Store, at: Instant| {
+            let env = |event: &str| Envelope { v: 1, source: "claude".into(), event: event.into(), payload: json!({"session_id": "a", "prompt": "go"}), ctx: Default::default(), wait: false };
+            store.apply(&env("UserPromptSubmit"), 0, &Settings::default(), at);
+            store.apply(&env("Stop"), 0, &Settings::default(), at);
+        };
+        let mut store = Store::default();
+        finish(&mut store, t0);
+        let mut e = engine(store, t0);
+        e.settings.expand_when_done = false;
+        assert!(e.update(Input::default(), t0).sessions[0].wave.unread);
+        // The person opens it: still marked while they look, seen once it is closed.
+        let open = e.update(Input { actions: vec![Act::Toggle], ..Default::default() }, later(1));
+        assert!(open.open && open.sessions[0].wave.unread);
+        let closed = e.update(Input { actions: vec![Act::Toggle], ..Default::default() }, later(2));
+        assert!(!closed.open && !closed.sessions[0].wave.unread);
+        // A panel that opened by itself and closed again was seen by nobody.
+        finish(&mut e.store, later(3));
+        e.open = true;
+        e.opened = Opened::Done;
+        // With no pointer in it, it closes by itself.
+        let closed = e.update(Input::default(), later(4));
+        assert!(!closed.open && closed.sessions[0].wave.unread);
+        let close = || Input { actions: vec![Act::Toggle], ..Default::default() };
+        // Unless the pointer was in it.
+        e.open = true;
+        e.opened = Opened::Done;
+        e.update(input(true), later(6));
+        let closed = e.update(close(), later(7));
+        assert!(!closed.open && !closed.sessions[0].wave.unread);
+    }
+
+    #[test]
+    fn the_pill_names_the_only_session_or_the_one_that_wants_a_look() {
+        let t0 = Instant::now();
+        let cwd = |store: &mut Store, session: &str, folder: &str| {
+            let payload = json!({"session_id": session, "cwd": folder, "prompt": "do the thing"});
+            let env = Envelope { v: 1, source: "claude".into(), event: "UserPromptSubmit".into(), payload, ctx: Default::default(), wait: false };
+            store.apply(&env, 0, &Settings::default(), t0);
+        };
+        // One session: its title, its mark and what it is doing.
+        let mut store = Store::default();
+        cwd(&mut store, "a", "/nowhere/shop");
+        let mut e = engine(store, t0);
+        let pill = e.update(Input::default(), t0).pill.unwrap();
+        let name = pill.name.unwrap();
+        assert_eq!((name.text.as_str(), name.verb.as_str(), pill.marks.len()), ("do the thing", "", 1));
+        assert!(!pill.status.is_empty() && pill.words.is_empty());
+        // Several, all working: nobody is named, the left counts them and each has a mark.
+        cwd(&mut e.store, "b", "/nowhere/api");
+        cwd(&mut e.store, "c", "/nowhere/docs");
+        let snap = e.update(Input::default(), t0);
+        let pill = snap.pill.unwrap();
+        assert_eq!((pill.name, pill.words.as_str(), pill.marks.len(), pill.status.as_str()), (None, "3 working", 3, ""));
+        assert_eq!(e.update(Input::default(), t0).pill.unwrap().words_color, TEXT, "as bright as a title, not greyed");
+        let width = snap.pill_w;
+        // One of them asks: it is named by its project, with why, and the pill is no wider.
+        approval(&mut e.store, "b", 7, "ls", t0);
+        let snap = e.update(Input::default(), t0);
+        let name = snap.pill.unwrap().name.unwrap();
+        assert_eq!((name.text.as_str(), name.verb.as_str(), name.verb_color), ("api", "asks", NEED));
+        assert_eq!(snap.pill_w, width);
+        // A second one wants a look: the left goes back to a count.
+        approval(&mut e.store, "c", 8, "ls", t0);
+        let pill = e.update(Input::default(), t0).pill.unwrap();
+        assert_eq!((pill.name, pill.words.as_str()), (None, "2 need you"));
+    }
+
+    #[test]
+    fn past_the_last_colour_sessions_share_the_one_given_longest_ago() {
+        let mut held: Vec<(usize, u64)> = vec![];
+        for turn in 1..=8 {
+            held.push((next_tint(&held, 8), turn));
+        }
+        // Eight sessions, eight colours, in order.
+        assert_eq!(held.iter().map(|h| h.0).collect::<Vec<_>>(), (0..8).collect::<Vec<_>>());
+        // The ninth shares with the first, the tenth with the second.
+        held.push((next_tint(&held, 8), 9));
+        assert_eq!(held[8].0, 0);
+        held.push((next_tint(&held, 8), 10));
+        assert_eq!(held[9].0, 1);
+        // A colour that came free is used before any is shared again.
+        held.retain(|h| h.0 != 5);
+        assert_eq!(next_tint(&held, 8), 5);
+    }
+
+    #[test]
+    fn each_session_works_in_its_own_colour_and_keeps_it() {
+        let t0 = Instant::now();
+        let mut e = engine(demo_store(t0), t0);
+        let snap = e.update(Input::default(), t0);
+        let tints: Vec<Rgb> = snap.sessions.iter().map(|s| s.wave.tint).collect();
+        assert!(tints.len() >= 2 && tints.len() <= TINTS.len());
+        for (i, t) in tints.iter().enumerate() {
+            assert!(TINTS.contains(t));
+            assert!(!tints[..i].contains(t), "two sessions share a colour");
+        }
+        // Subagents share their session's colour.
+        let with_subs = snap.sessions.iter().find(|s| s.subs.is_some()).unwrap();
+        assert!(with_subs.subs.as_ref().unwrap().rows.iter().all(|r| r.wave.tint == with_subs.wave.tint));
+        // A session keeps its colour when another one leaves the list.
+        let kept: Vec<(SesId, Rgb)> = snap.sessions.iter().skip(1).map(|s| (s.id.clone(), s.wave.tint)).collect();
+        let gone = snap.sessions[0].id.key.clone();
+        e.store.sessions.retain(|s| s.key != gone);
+        let snap = e.update(Input::default(), t0);
+        for (id, tint) in kept {
+            assert_eq!(snap.sessions.iter().find(|s| s.id == id).unwrap().wave.tint, tint);
+        }
+    }
+
+    #[test]
+    fn the_snapshot_describes_the_demo_sessions() {
+        let t0 = Instant::now();
+        let mut e = engine(demo_store(t0), t0);
+        e.update(Input { screen: Some(Screen { notch_w: 180.0, bar_h: 32.0 }), ..Default::default() }, t0);
+        let snap = e.update(Input::default(), t0);
+        assert_eq!((snap.pill_w, snap.pill_h, snap.middle_w), (180.0 + 2.0 * PILL_SIDE, 32.0, 180.0));
+        assert!(snap.pill.is_some() && snap.empty.is_none());
+        let first = &snap.sessions[0];
+        assert!(first.full && first.needs);
+        assert_eq!(first.tags.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), vec!["Sample", "Claude", "iTerm"]);
+        assert!(first.pending.as_ref().unwrap().heading.contains("wants to"));
+        assert!(first.subs.as_ref().unwrap().rows.len() >= 2);
+        // It goes over the wire as JSON.
+        let text = serde_json::to_string(&snap).unwrap();
+        assert!(text.contains("\"next_wake_ms\""));
+        // Nothing running and nothing to connect: an empty panel says so, and a notch hides the pill.
+        let mut e = engine(Store::default(), t0);
+        let snap = e.update(Input { screen: Some(Screen { notch_w: 180.0, bar_h: 32.0 }), ..Default::default() }, t0);
+        assert_eq!(snap.empty, Some(Empty { connect: false, found: vec![] }));
+        assert_eq!(snap.pill_w, 180.0);
+        assert!(!snap.has_content);
+        assert_eq!(snap.next_wake_ms, None, "nothing to wait for");
+    }
+
+    #[test]
+    fn actions_arrive_as_json() {
+        let text = r#"{"pointer_in":true,"on_screen":[{"req":{"key":"claude:s","sample":false,"conn":3},"x":1,"y":2,"readable":true}],
+            "actions":[{"t":"allow","req":{"key":"claude:s","sample":false,"conn":3}},{"t":"hotkey","id":"toggle"},{"t":"toggle"},
+            {"t":"allow_always","req":{"key":"k","sample":true,"conn":1},"ticks":[true,false]},{"t":"set_settings","settings":{"volume":0.3}}]}"#;
+        let input: Input = serde_json::from_str(text).unwrap();
+        assert_eq!(input.actions.len(), 5);
+        assert!(matches!(&input.actions[4], Act::SetSettings { settings } if settings.volume == 0.3 && settings.hover_delay == 0.15));
+    }
+
+    #[test]
+    fn hide_when_idle_hides_the_pill_after_half_a_minute() {
+        let t0 = Instant::now();
+        let mut e = engine(Store::default(), t0);
+        e.settings.hide_when_idle = true;
+        let snap = e.update(Input::default(), t0);
+        assert!(!snap.hidden);
+        assert!(snap.next_wake_ms.unwrap() <= 30_000);
+        assert!(e.update(Input::default(), t0 + Duration::from_secs(31)).hidden);
+    }
+}
+
+/// A number of seconds from the settings as a length of time. The file is the person's to edit,
+/// and a number too large, or not a number at all, must not stop the app.
+fn seconds(value: f32) -> Duration {
+    Duration::from_secs_f32(if value.is_finite() { value.clamp(0.0, 3600.0) } else { 0.0 })
+}
+
+#[cfg(test)]
+mod seconds_tests {
+    use super::seconds;
+    use std::time::Duration;
+
+    #[test]
+    fn a_setting_no_clock_can_hold_is_brought_into_range() {
+        assert_eq!(seconds(1e30), Duration::from_secs(3600));
+        assert_eq!(seconds(f32::INFINITY), Duration::ZERO);
+        assert_eq!(seconds(f32::NAN), Duration::ZERO);
+        assert_eq!(seconds(-4.0), Duration::ZERO);
+        assert_eq!(seconds(6.0), Duration::from_secs(6));
+    }
+}

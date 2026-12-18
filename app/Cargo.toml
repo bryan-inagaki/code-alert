@@ -1,0 +1,28 @@
+[package]
+name = "code-alert"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A panel at the top of the screen that shows what your coding agents are doing."
+
+[lib]
+name = "code_alert"
+path = "src/lib.rs"
+# The Swift app in ../mac links the static library.
+crate-type = ["rlib", "staticlib"]
+
+[[bin]]
+name = "code-alert-bridge"
+path = "src/bin/bridge.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+libc = "0.2"
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+opt-level = 2
+strip = true

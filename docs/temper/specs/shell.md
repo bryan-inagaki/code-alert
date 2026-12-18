@@ -1,0 +1,177 @@
+# The Mac app
+
+**Owns:** the native Swift front end and its boundary with the Rust engine: the C calls, what Swift sends and what it draws, when it asks the engine again, the panel window, the keyboard, the menu bar item, the global shortcuts, how the pill, the top row, session rows and subagents are drawn, launch options, test hooks, and the build. **Paths:** `mac/Sources/CodeAlert/` (the cards in `Cards.swift` are shared with Approvals), `mac/Sources/CCodeAlert/`, `mac/Package.swift`, `mac/scripts/build.sh`, `app/src/ffi.rs`
+
+Terms used here. The **engine** is the Rust library in `app/`. A **snapshot** is the JSON the engine returns from `ca_update`: everything that should be on screen. An **action** is one thing the person did, sent to the engine as a JSON object with a `t` field. The **panel** is the app's one floating window; closed it shows the **pill**, open it shows the **top row** and the **list** of sessions. A **wave** is the small animated mark that shows a session's state. The **ears** are the two small curves, 7 points wide, that join the panel's shape to the top edge of the screen.
+
+## MA1. The boundary with the engine
+
+- **MA1.1 The calls.** Swift reaches the engine only through the C functions declared in `mac/Sources/CCodeAlert/include/` and defined in `app/src/ffi.rs`: `ca_start`, `ca_update`, `ca_force_open`, `ca_stop`, `ca_free`, `ca_version` and `ca_wave`. Every call is made on the main thread.
+- **MA1.2 Text both ways.** `ca_start` and `ca_update` take a JSON string and return a JSON string that Swift frees with `ca_free`. `ca_version` returns text that is not freed. A failure inside either call, including a panic, comes back as `{"error": "..."}` and never crosses the boundary any other way.
+- **MA1.3 Starting.** `ca_start` gets `{"mode": "live"}`, `{"mode": "samples"}` (the `--samples` option) or `{"mode": "demo", "demo": NAME}` (the picture options), and a wake function. The engine calls the wake function from other threads when a message from an agent arrived; Swift answers by queuing one `ca_update` on the main thread. When `ca_start` returns an error, Swift writes it to standard error and exits, with status 0 when the text contains `already running` and 1 otherwise.
+- **MA1.4 What Swift sends.** Each `ca_update` carries:
+  - `screen`: `notch_w` and `bar_h` (MA3.4);
+  - `still`: whether macOS is set to reduce motion;
+  - `front_app`: the bundle id of the app in front, when there is one;
+  - `pointer_in`: whether the pointer is on the panel (MA3.9);
+  - `typing`: whether a text box in the panel has the keyboard (MA4.2);
+  - `on_screen`: the cards wholly on screen (MA5);
+  - `actions`: every action since the last call, in order, then the queue is emptied.
+- **MA1.5 Actions.** An action names what was clicked or pressed and what it was for, and nothing else. One that concerns a request carries that request's id as the snapshot gave it (`key`, `sample`, `conn`); one that concerns a session carries the session's id (`key`, `sample`). The names are `allow`, `deny`, `allow_always`, `pass_through`, `answer`, `jump`, `mark_read`, `remove`, `open_settings`, `toggle_sounds`, `set_up_agents`, `skip_set_up`, `toggle`, `escape`, `quit`, `hotkey`, `set_settings`, `connect`, `disconnect`, `connect_all`, `remove_everything`, `test_sound`, `show_samples` and `clear_samples`. An action is sent to the engine at once, in a `ca_update` of its own.
+- **MA1.6 Draws only the snapshot.** Swift draws what the snapshot says: which sessions, in which order, with which words, colours, tags, buttons and waves; whether the panel is open or hidden; the pill's size. It holds no session state of its own. The only things it keeps between snapshots are what the person has filled in on a card that has not been answered (typed text, ticks, the question being shown, which extra parts of the card are open), kept per request id and dropped when that request is no longer in the snapshot.
+- **MA1.7 No decision about an answer.** Swift never replies to an agent and never decides whether an answer takes effect. A click on Allow, Deny or any other answering button sends the action; the engine applies every guard (see Approvals) and the next snapshot shows the result. Swift does not hold a button back for the guards of Approvals AP1.7 or AP2.3: it sends the click and the engine ignores it. Swift only greys out "Allow and remember" while nothing sendable is ticked, and "Next" or "Send" on a question while nothing is picked or typed.
+- **MA1.8 Settings.** A changed setting is shown at once in the copy of the settings Swift holds, so a slider follows the pointer, and is sent whole as `set_settings`. The engine keeps and saves it (see Settings and sounds).
+- **MA1.9 What Swift does on the engine's word.** After each snapshot Swift plays every sound in `sounds` (file path and volume) once, claims or releases shortcuts as `hotkeys_base` and `hotkeys_answer` say (MA10), shows the Settings window when `show_settings` is true, and quits when `quit` is true.
+- **MA1.10 A bad reply.** When a `ca_update` reply cannot be read as a snapshot, the screen stays as it was. When the very first reply cannot be read, the app stops with `Code Alert's core did not answer.`
+- **MA1.11 The wave.** Swift draws a wave by calling `ca_wave` for every frame with the wave's state from the snapshot and the time, and stroking the pieces it returns (at most 16; ten numbers each: x, y, width, height, turn in degrees, red, green, blue, opacity, glow). How a wave moves is decided in the engine. Swift changes one thing: a piece in the engine's work colour (63, 208, 194) is drawn in the wave's `tint` when the snapshot gives one.
+
+## MA2. When the engine is asked
+
+- **MA2.1 No fixed rate.** There is no steady tick. Swift calls `ca_update`:
+  - at once for each action;
+  - when the engine's wake function fires;
+  - when the snapshot's `next_wake_ms` has passed;
+  - when the pointer moves onto or off the panel (only on the change, not on every move);
+  - when the screens change;
+  - 0.05 seconds after a card's reported place, its readable state, or the list's visible size changes, once for any number of such changes;
+  - right after the panel finishes opening or starts closing, after the panel gains or loses the keyboard, and after the macOS display accessibility options change.
+- **MA2.2 The next wake.** Every snapshot replaces the timer. Swift waits `next_wake_ms`, never less than 0.01 seconds. A wait of 1 second or more may fire late by up to a tenth of its length, at most 1 second; a shorter wait has no slack. When `next_wake_ms` is absent no timer runs and the engine is asked again only for one of the other reasons in MA2.1.
+- **MA2.3 What the engine asks for.** The engine chooses the wait (`app/src/engine.rs`): at most 1 second while the panel is open, at most 5 seconds while it is closed with sessions listed, sooner when a rest time, a flash or a pause is about to end, and in a live run at most 20 seconds, for its check of the hooks.
+- **MA2.4 Unchanged snapshots.** A snapshot equal to the one on screen (sounds apart) is not published again, so nothing is redrawn.
+- **MA2.5 Frames.** A wave is redrawn at up to 60 frames a second, and at up to 12 while its session is ready (phase 0) or marked as stalled. A wave stops being redrawn when it is finished or failed (phase 9 or 10), its snapshot says that was more than 5 seconds ago, and no subagent is drawn beside it.
+- **MA2.6 Reduced motion.** While macOS is set to reduce motion, Swift sends `still: true` and the snapshot's `still` comes back true. Then the panel opens and closes without animation, and no wave moves: each is drawn in its settled pose. The waits of MA3.7, MA3.8 and MA5.2 stay the same.
+
+## MA3. The panel window
+
+- **MA3.1 Kind of window.** The panel is one borderless, non-activating `NSPanel`: clear background, not opaque, no shadow, not movable, no window animation, dark appearance, accessibility title `Code Alert`. It can become the key window (the one that has the keyboard) and can never become the main window. It does not hide when another app is active.
+- **MA3.2 Never the active app.** The app runs with the accessory activation policy: no Dock icon and no menu bar of its own. Nothing the panel does makes Code Alert the active app: showing it, opening it, clicking in it or typing in it. The panel is always shown with `orderFrontRegardless`, never by activating. The one thing that makes Code Alert active is showing the Settings window (MA11.3).
+- **MA3.3 Level and spaces.** The panel's level is the main menu's level plus 3, so it can cover the notch and the menu bar strip. The level is set after `isFloatingPanel = true`, because setting that property puts the window back at the floating level, below the menu bar. The panel joins all spaces, stays put when spaces change, shows over full-screen apps, and is left out of window cycling. macOS is not allowed to move it down out of the menu bar.
+- **MA3.4 Screen and notch.** The panel sits on the first screen macOS lists, the one with the menu bar. The notch is measured from what macOS reports in public: when the screen's top safe-area inset is above 0 and it has both top auxiliary areas, the notch width is the screen width minus the two areas' widths, used when it is above 20 points; the bar height is then the top inset. With no notch, `notch_w` is 0 and the bar height is the distance from the screen's top to the top of its visible area, or 24 points when that is under 20 (a menu bar set to hide). With no screen at all the values are a 1512 by 982 frame, no notch and a 24-point bar. The values are measured at launch and again whenever the screens change.
+- **MA3.5 Pill size.** The pill's width, height and middle width come from the snapshot (`pill_w`, `pill_h`, `middle_w`; see Panel). As the engine sets them today: each side of the middle is 140 points; the middle is the notch, or 10 points without one; the height is the bar height, at least 22 points; the notch width and the height each include the person's fine-tuning setting. With no session listed the pill is exactly the notch, or 58 points wide without one.
+- **MA3.6 Place and size.** The window hangs from the top edge of the screen, centred. Closed it is `pill_w` plus the two ears wide and `pill_h` tall. Open it is the open width plus the two ears, where the open width is the larger of the "widest" setting and `pill_w` + 60, and its height is the top row plus the list's wanted height plus 12, never more than the larger of the "tallest" setting and the top row plus 80. The top row is `pill_h` tall, at least 30. The width is rounded up to an even number of points and the height up to a whole one.
+- **MA3.7 Growing and shrinking.** The window grows at once to cover the larger of its current and wanted sizes, so there is room to animate into, and shrinks to the wanted size 0.35 seconds later, so nothing invisible is left in the way of clicks. Each new snapshot starts that wait again. The drawing keeps one size (a 1200-point square hung from the window's top centre), so resizing the window never moves what is drawn.
+- **MA3.8 Shape and animation.** The panel is drawn as one black shape: square at the top, round at the bottom (radius 11 closed, 24 open), with the ears. Opening and closing animate the shape's size and radius over 0.30 seconds. The list stays in the window until 0.35 seconds after closing starts, clipped to the shape.
+- **MA3.9 Hidden.** When the snapshot says `hidden`, or the pill is 0.5 points wide or less, and the panel is closed, the window is taken off screen 0.35 seconds later and takes no clicks.
+- **MA3.10 Pointer.** `pointer_in` is true when the panel is closed and the pointer is inside a box `pill_w` + 8 wide and `pill_h` + 2 tall at the top centre of the screen, or when it is open and the pointer is inside the window's frame grown by 10 points on every side. It is false while the window is off screen. It is found with a tracking area, not by polling.
+- **MA3.11 First click.** The first click on the panel acts on what was clicked, though the panel's window is not the active one. A click on a button does not give the panel the keyboard.
+- **MA3.12 Clicks outside the shape.** The app does not set the window to ignore the mouse. Clicks elsewhere reach other apps because the window is kept no larger than the box around what is drawn (MA3.7).
+
+## MA4. The keyboard
+
+- **MA4.1 Only a text box.** The panel becomes the key window only when a view in it needs the keyboard (`becomesKeyOnlyIfNeeded`). The only such views are the text boxes on a card. Clicking anything else leaves the keyboard with the app the person was working in.
+- **MA4.2 Typing.** `typing` is true when the panel is the key window and its first responder is a text editor.
+- **MA4.3 Handing back.** The keyboard is handed back by clearing the panel's first responder, ordering the panel out and ordering it front again without activating, which returns the keyboard to the app that had it. This is done when the panel is the key window and either the panel closes, or a snapshot arrives and no text box holds the keyboard any more (for example its card was answered).
+- **MA4.4 Escape.** While the panel has the keyboard and is open, Escape sends `escape` and is not passed on. Escape pressed in another app is not seen.
+- **MA4.5 Editing keys.** A main menu nobody sees supplies Quit (⌘Q), Close (⌘W), Undo, Redo, Cut, Copy, Paste and Select All, so those keys work in the panel's text boxes and in the Settings window.
+
+## MA5. Reporting cards for the guards
+
+- **MA5.1 What is reported.** For each card Swift tracks the frame of its answering part, measured in the list's own coordinates, where (0, 0) is the top left of the visible part of the list. The answering part is: on an approval card, the text box and everything under it down to the buttons, without the heading line; on a plan card, the same; on a question card, the whole card. Swift also tracks the size of the visible part of the list.
+- **MA5.2 Fully open.** The panel counts as fully open from 0.33 seconds after the snapshot that opened it until the snapshot that closes it. A close and reopen inside that time starts the wait again.
+- **MA5.3 The list sent.** `on_screen` is empty unless the snapshot says open, the panel is fully open and the list has a height. Otherwise it holds one entry for each session's current request whose answering part lies wholly inside the visible part of the list, with half a point of slack, ordered top to bottom. Each entry gives the request id, `x` and `y` (the part's top left) and `readable`. Whether that is enough for an answer is the engine's decision (Approvals AP2.2).
+- **MA5.4 Readable.** `readable` is true for an approval card when its action text fits in its box (the text is no taller than 124 points) or the box is scrolled to within 1 point of its end, and for a card with no action text. It is true for a plan card. It is not reported for a question card, so it is false.
+- **MA5.5 Leaving.** A card that leaves the list has its frame cleared. Frames, readable states and filled-in forms are dropped for every request that is no longer in the snapshot. A request that takes another's place on a card starts afresh, scrolled to the top.
+- **MA5.6 The flash.** A card whose request id equals the snapshot's `flash` is drawn with a 2-point outline in the need colour and a faint fill of it. The outline is taken from the card's margin, so no card moves when one flashes.
+
+## MA6. The closed pill
+
+- **MA6.1 Fixed sides.** The pill is `pill_w` wide and `pill_h` tall. Its middle is `middle_w` wide and empty. Each side is half of what is left, whatever it shows, so the pill never changes size with its contents.
+- **MA6.2 Centred contents.** Each side's contents are centred in it, with 8 points kept clear at both ends.
+- **MA6.3 Left side.** When the snapshot names a session, the left side shows the agent's badge (18 points, MA9), the name in 12-point text, cut short with an ellipsis when it does not fit, and the verb, when there is one, in its own colour and never cut short. Otherwise it shows the snapshot's words in their colour.
+- **MA6.4 Right side.** The right side shows one wave per mark, in order, then the status text when there is one. A mark that stands for several sessions has their number after it in 12-point text.
+- **MA6.5 Scale of the marks.** A mark's wave is drawn at scale 1.15, the scale of a full row's wave in the list (MA8.2). A mark with subagents drawn beside it is drawn at scale 1. Each mark takes 28 points of width; a single mark standing for one session takes 34, or 46 with subagents beside it. Each mark's wave runs 0.37 seconds behind the one before it, so they do not move in step. While the pointer is on the pill the waves stand up a little.
+- **MA6.6 Nothing to show.** With no pill in the snapshot, a screen without a notch shows a 6-point grey dot and a screen with a notch shows nothing.
+- **MA6.7 Click.** A click anywhere on the pill, its middle included, sends `toggle`. The pill is one accessibility button named `Code Alert, ` followed by the snapshot's summary, or `Code Alert` when there is none.
+
+## MA7. The open panel's top row
+
+- **MA7.1 Contents.** From the left: the snapshot's summary on one line in 13-point text, in the need colour when `summary_need` is true; then, at the right, the sound button, the settings button and the quit button.
+- **MA7.2 Sound.** The sound button shows a speaker with waves and the tip `Sounds are on`, or a struck-through speaker in coral and the tip `Sounds are off`. A click sends `toggle_sounds`.
+- **MA7.3 Settings.** The settings button (tip `Settings`) sends `open_settings`.
+- **MA7.4 Quit needs two clicks.** The first click on the quit button (tip `Quit Code Alert`) sends nothing; the button becomes `Quit?` in coral with the tip `Click again to quit Code Alert`. A click on `Quit?` sends `quit`. `Quit?` turns back into the quit button after 4 seconds, or when the panel closes.
+
+## MA8. Session rows and subagents
+
+- **MA8.1 Two sizes of row.** The snapshot marks each session `full` or not. A full row may have a second and third line (the last prompt after `You: `, and a status line of as many rows as the snapshot allows). A row that is not full is drawn dimmer and tighter.
+- **MA8.2 The wave.** Each row starts with a 34-point column holding the session's wave, at scale 1.15 on a full row and 0.75 otherwise. A full row's wave sits 3 points left of the column's middle.
+- **MA8.3 Title.** The title is the project in semibold, ` ⎇ ` and the worktree in grey, ` · `, then the session's name in semibold, on one line, cut short where the tags begin. Tags follow as small chips, then the age chip. A session with no age shows a small still wave in its place.
+- **MA8.4 Box.** Only a full row that needs the person has a box: a card-coloured fill and an outline in the need colour. Any other row has no box and gets a faint fill while the pointer is on it.
+- **MA8.5 Clicks.** A click on a row's head sends `mark_read` and, when "Clicking a session goes to its terminal" is on, `jump` (see Going to a session). A right click offers `Go to this session` and `Remove from the list`. A session that wants attention without a request shows a `Go to it` button.
+- **MA8.6 Subagents: no box.** A session's subagents are listed under its head with no box and no fill, under a one-line heading `Subagents · ` and the snapshot's summary.
+- **MA8.7 Subagents: the line.** A 2-point line runs down the left of the subagent list, centred under the middle of the parent's wave, in the parent's colour at 45% strength. The parent's colour is the tint of the parent's wave; when the snapshot gives none, the work colour.
+- **MA8.8 Subagents: alignment.** The heading and each subagent's wave start 42 points from the row's left edge, where the parent's title starts. Each subagent has a wave in a 14-point column, its name in semibold 6 points after it, and its state after that, never cut short; a long name gives way. What a running subagent is doing is on a line of its own, starting under its name.
+- **MA8.9 Subagents: waves.** Every part of a subagent's wave is drawn in the parent's colour, at scale 0.6, each 0.3 seconds behind the one above. A running one moves. A finished one comes to rest and is no longer redrawn 5 seconds after it finished; it and its name are dimmed. A subagent that waits for the person is the exception: its wave keeps the engine's colours for waiting, and the line saying what it waits for is in the need colour.
+- **MA8.10 Text sizes.** Text in the panel that is read is never smaller than 11 points. The "Text size" slider runs from 11 to 16 points and sets the size of titles; every smaller size worked out from it is raised to 11 when it would fall below. Fixed sizes are 12 points (the pill, small text buttons) and 13 points (the top row, card buttons). The letters in a badge are a mark, not text to read, and are smaller (MA9.3).
+
+## MA9. Agent badges
+
+- **MA9.1 With a mark.** A badge is a rounded square in a faint wash of the agent's colour. For these agent ids it holds the agent's own mark, drawn in the agent's colour: `claude`, `codex`, `cursor`, `gemini`, `copilot`, `windsurf`, `qwen`, `trae`, `kimi`, `opencode`.
+- **MA9.2 With letters.** Every other agent's badge holds the letters the snapshot gives. For the agents the engine knows, those are `droid` DR, `codebuddy` CB, `qoder` QD, `qodercn` QC, `workbuddy` WB, `grok` GK, `kiro` KR. Any other source gets the first two letters or digits of its name in capitals, or `??`.
+- **MA9.3 Sizes.** The badge is 18 points in the pill and 26 points in Settings. A mark fills 62% of the badge. Letters are monospaced at 46% of the badge's size.
+- **MA9.4 Where the marks come from.** The marks are outlines built into the program (`Logos.swift`), taken from the Simple Icons collection, which is released under CC0. They are used only to say which product a session belongs to. The app's own look, including its menu bar mark, is its own.
+
+## MA10. Global shortcuts
+
+- **MA10.1 The keys.** Four shortcuts work from any app, each Control + Option with one key: Space sends `hotkey` with id `toggle`, Y `allow`, N `deny`, J `jump`. What each one does is the engine's decision (see Approvals AP2.4 and Going to a session).
+- **MA10.2 No permission.** They are registered as system hot keys (Carbon), which needs no permission from the person.
+- **MA10.3 Claimed on the engine's word.** After each snapshot, Space and J are claimed while `hotkeys_base` is true and released while it is false; Y and N follow `hotkeys_answer`, so they stay free for other apps while nothing is waiting. A key that could not be claimed is tried again after the next snapshot.
+
+## MA11. Menu bar item and Settings window
+
+- **MA11.1 The item.** In a live run the app has a menu bar item: a square template image of seven rounded bars forming a swell, with the tip `Code Alert`.
+- **MA11.2 Its menu.** `Open Panel` sends `toggle`. `Settings…` sends `open_settings`. `Sounds` sends `toggle_sounds` and is ticked while sounds are on. `Quit Code Alert` quits at once, with no second click.
+- **MA11.3 Settings window.** When the snapshot says `show_settings`, the app shows one ordinary window titled `Code Alert Settings`, 760 by 600 points, no smaller than 620 by 420, with the tabs Agents, Panel, Sounds, Shortcuts and About, and makes Code Alert the active app so the window can be used. The window is made once and reused. What the tabs hold belongs to Settings and sounds and to Agents and hooks.
+- **MA11.4 Quitting.** Quitting, by any route, calls `ca_stop` first, which stops listening and removes the socket.
+
+## MA12. Launch options and environment
+
+- **MA12.1 Plain.** `code-alert` with no option runs the panel. `--samples` runs it with sample sessions added (see Approvals AP3). `--version` prints `code-alert ` and the version and exits. `--help` or `-h` prints the options and exits.
+- **MA12.2 Panel picture.** `--screenshot FILE` saves one PNG of the panel and exits. `--screenshot` or `--settings-shot` as the last argument, with no file after it, prints what is missing to standard error and exits with 2; it never starts the live app. It starts a demo engine, which holds made-up sessions only. `--demo` picks them: `asks`, `cut` (the plan and the question of `asks`, as cards whose request arrived cut), `calm`, `busy`, `solo` or `empty`; with no `--demo`, the `CODE_ALERT_DEMO` variable is used, and with neither the engine's default set. `--closed` shows the pill and not the open panel. The picture is 900 by 620 points: the panel on a stand-in desktop with a menu bar strip, as on a screen with a 186-point notch and a 32-point bar.
+- **MA12.3 Settings picture.** `--settings-shot FILE` saves one PNG of the Settings window, 760 by 600 points, and exits. `--tab` picks the tab: `agents` (the default), `panel`, `sounds`, `shortcuts` or `about`.
+- **MA12.4 Picture runs touch nothing.** A picture run shows no panel, no menu bar item and no Settings window on the desktop, claims no shortcut, and draws in a window placed where no screen shows it. It takes the picture 2.5 seconds after starting, makes the file's folder when missing, and exits with 0. It exits with 1 when the picture cannot be made or saved, and with 2 after 60 seconds whatever happened.
+- **MA12.6 Recording.** In a test build only, `--film FOLDER [--seconds N] [--fps N] [--script STEPS]` records the panel: the real views, driven by the real engine listening on its socket, drawn in a window nobody can see or click, saved as one PNG per frame named by when it was drawn. The background is see-through and the picture is drawn at twice its size in points. `STEPS` is `seconds:what` separated by commas, where `what` is `toggle`, `in` or `out` (the pointer on or off the panel) or `click@x;y`, a real click at that point. Because a recording clicks its own buttons, the option does not exist in the app people run: there it prints that it is only in a test build and exits with 2.
+- **MA12.5 `HOME`.** The engine keeps its own files (settings, launcher, socket, backups) in `.code-alert` under the folder named by `HOME`, and does not start when `HOME` is not set (see Agents and hooks AG2.1). A live run is kept away from the person's real files by setting `HOME` to a throwaway folder. `CODE_ALERT_SOCKET`, when set, names the socket instead (see Agents and hooks).
+- **MA12.6 `CODE_ALERT_DEBUG`.** When set to anything, the app writes what the panel does to standard error, each line starting `code-alert: `: actions sent, the panel opening and closing, window sizes, which cards are on screen, mouse presses, and each message from an agent.
+- **MA12.7 `CODE_ALERT_EXIT_AFTER`.** In a live run, when set to a number N, the app stops the engine and exits with 0 after N seconds. It is not read in a picture run.
+
+## MA13. Test hooks
+
+- **MA13.1 Debug builds only.** A hook that lets a test act as the person exists only inside `#if DEBUG`. The release build that `build.sh` makes does not contain one. No environment variable alone can answer a request in a release build.
+- **MA13.2 The hooks.** There are two, both read at launch in a live run:
+  - `CODE_ALERT_TEST_HOTKEYS`, as `seconds:name,seconds:name`: sends `hotkey` with id `name` after that many seconds.
+  - `CODE_ALERT_TEST_CLICK`, as `seconds:x,y;seconds:x,y`: presses and releases the mouse on the panel at that point, measured from the window's bottom left. It is read only when `CODE_ALERT_DEBUG` is also set.
+- **MA13.3 Same path.** Both hooks go through the same actions and the same engine guards as a real press or click.
+
+## MA14. The bridge helper
+
+- **MA14.1 Beside the program.** The agents' hooks reach the app through the helper program `code-alert-bridge` (see Agents and hooks). The build puts it in the app next to the main program, in `Contents/MacOS`.
+- **MA14.2 Pointed at on every start.** Each live start, the engine rewrites the launcher `~/.code-alert/bin/code-alert-bridge` so that it runs the helper that sits beside the running program. The helper itself is not copied, and the launcher does nothing when no helper is there. A picture run writes no launcher.
+- **MA14.3 One copy.** A second copy started while one is running exits with status 0 and the message `Code Alert is already running.`
+
+## MA15. The build
+
+- **MA15.1 The script.** `sh mac/scripts/build.sh` builds, in order: the engine as a static library and the `code-alert-bridge` helper (both `cargo build --release` into `app/target/native`), then the Swift program (`swift build -c release`, giving `mac/.build/release/code-alert`), then the app. `--no-app` stops before the app.
+- **MA15.2 The app.** The app is `mac/dist/Code Alert.app`, made afresh each time, holding `Contents/MacOS/code-alert`, `Contents/MacOS/code-alert-bridge` and `Contents/Info.plist`.
+- **MA15.3 Info.plist.** Name and display name `Code Alert`; bundle id `us.inagaki.code-alert`; executable `code-alert`; both version fields set to the version in `app/Cargo.toml`; minimum macOS 15.0; `LSUIElement` true, so there is no Dock icon; high resolution capable; and a line telling the person why the app asks to control other apps: `Code Alert uses this only to bring the terminal tab of a session to the front when you click it.`
+- **MA15.4 Signing.** With no `CODE_ALERT_SIGN_IDENTITY` in the environment, the app is signed ad hoc (`codesign --force --deep --sign -`), for this Mac only, so macOS remembers the permissions granted to it; when that fails the build still succeeds and says so. With it, the helper and then the app are signed with that Developer ID certificate, the hardened runtime and a timestamp; the app carries one entitlement, to send Apple events (`mac/scripts/entitlements.plist`), and the signature is verified. When `CODE_ALERT_NOTARY_PROFILE` also names a notarytool keychain profile, the app is sent to Apple to be notarised, the ticket is stapled to it, Gatekeeper's verdict is checked, and `mac/dist/Code-Alert-<version>.zip` is made for handing out. Any failure in this signing, notarising or checking fails the build. No certificate name, team id or password is kept in the repo.
+- **MA15.5 The package.** The Swift package needs macOS 15, is built in Swift 5 language mode, and links the engine's static library `code_alert` from `app/target/native/release`, with `iconv` and the Carbon framework. `swift build` by itself links only after the engine has been built.
+
+## MA16. Finish line
+
+**Must do:**
+
+- `ca_wave` writes one piece of ten numbers per part and never more pieces than the caller made room for.
+- An error from the engine comes back from the C call as `{"error": "..."}`.
+- `sh mac/scripts/build.sh` produces `mac/dist/Code Alert.app` with the main program and `code-alert-bridge` in `Contents/MacOS`, bundle id `us.inagaki.code-alert`, `LSUIElement` true and minimum macOS 15.0.
+- The release program does not contain the text `CODE_ALERT_TEST_HOTKEYS` or `CODE_ALERT_TEST_CLICK`.
+- `code-alert --screenshot FILE --demo asks` and `code-alert --settings-shot FILE --tab panel` each save a PNG and exit with 0, with no window on the desktop.
+- A live run with `HOME` set to an empty folder and `CODE_ALERT_EXIT_AFTER=5` creates `.code-alert` in that folder and exits with 0.
+- The full test suite passes.
+
+**May miss:**
+
+- Everything about the window is checked by hand: its level, that it never makes Code Alert the active app, the first click, the keyboard being handed back, the place on the screen and the notch measurement.
+- How the pill, the top row, session rows and subagents look is checked by eye in the pictures of MA12, not by automated tests.
+- A screen other than the one with the menu bar never shows the panel.
+- Global shortcuts that another app already holds are not claimed, and the app does not say so.
+- Escape closes the panel only while the panel has the keyboard.

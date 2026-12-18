@@ -1,0 +1,125 @@
+# Settings and sounds
+
+**Owns:** the settings file and every setting in it; the sounds, when one is chosen and how it is played; reminders; the global shortcuts; the Settings window. **Paths:** `app/src/settings.rs`, `app/src/sound.rs`, `app/scripts/make-sounds.py`, `app/assets/sounds/`, `mac/Sources/CodeAlert/SettingsView.swift`, `mac/Sources/CodeAlert/Hotkeys.swift`
+
+## ST1. The settings file
+
+- **ST1.1 Where.** Settings are kept in one JSON file, `~/.code-alert/settings.json`.
+- **ST1.2 Loading.** The file is read once, when the app starts. A file that is missing, cannot be read or is not a JSON object gives every setting its default. Each field is read by itself: a known field whose value is of the wrong type takes its own default, and every other field keeps the value in the file.
+- **ST1.6 Times out of range.** A length of time from the file (`hover_delay`, `done_dwell`) is used as no less than 0 and no more than an hour, and as 0 when it is not a number a clock can hold. A value like that never stops the app.
+- **ST1.3 Missing and unknown fields.** A field missing from the file takes its default (ST2). A field the app does not know is ignored, and is gone from the file after the next save.
+- **ST1.4 Saving.** The whole file is written after every change, as indented JSON. The `.code-alert` folder is made if needed. The text is written to `settings.json.tmp` and then renamed over `settings.json`, so the file is never half written. A save that fails is ignored and the change stays in effect until the app quits.
+- **ST1.5 Applying a change.** The Settings window sends the complete set of settings on every change. The engine takes it as it is, without checking ranges, and saves only when it differs from what it holds. The values listed in ST2 are what the window offers; a file edited by hand can hold others.
+- **ST1.6 Pictures.** When the app is started to make a picture, the file is neither read nor written and every setting has its default.
+- **ST1.7 Earlier default sounds.** `sound_set` records which set of default sounds the file has been moved to; the current set is 2, and a file without the field counts as set 0. On loading a file below set 2:
+  - When `sounds` has no `finished_long` entry, one is added: the sound chosen for `finished` when there is one and it is not `Glass`, otherwise `Big finish`. Then `needs_you` changes from `Ping` to `Knock knock`, `finished` from `Glass` to `Done`, and `error` from `Basso` to `Alarm chord`.
+  - `compacting` changes from `Submarine` to `Wave`, and `reminder` from `Purr` to `Knock knock`.
+  - Any other chosen sound, including `Off`, is kept. `sound_set` becomes 2, so a person who later picks one of the replaced sounds keeps it.
+
+## ST2. The settings
+
+- **ST2.1 Table.** Every setting, by its name in the file.
+
+| Name in the file | Default | Offered values | What it does |
+|---|---|---|---|
+| `onboarded` | `false` | set by the app | The first-run offer to connect agents was taken or skipped. See "Agents and hooks". |
+| `expand_on_hover` | `true` | on, off | Expand on hover: the panel opens when the pointer rests on the pill. |
+| `hover_delay` | `0.15` | 0 to 1 second, in steps of 0.05 | How long the pointer must rest before the panel opens. Offered only while `expand_on_hover` is on. |
+| `collapse_on_leave` | `true` | on, off | The panel closes when the pointer leaves it. |
+| `expand_for_attention` | `true` | on, off | The panel opens by itself when a request arrives. |
+| `expand_when_done` | `true` | on, off | Expand when done: the panel opens by itself when an agent finishes or fails. |
+| `done_dwell` | `6.0` | 2 to 20 seconds, in steps of 1 | How long the panel stays open after it opened for a finished turn. Offered only while `expand_when_done` is on. |
+| `smart_suppression` | `true` | on, off | The panel does not open by itself while the session's own terminal is the front app. |
+| `hide_when_idle` | `false` | on, off | Hide when idle: the closed pill disappears after 30 seconds with no session working or waiting for the person, and comes back on activity. |
+| `max_width` | `520.0` | 380 to 760 points, in steps of 10 | The widest the open panel gets. |
+| `max_height` | `460.0` | 240 to 800 points, in steps of 10 | The tallest the open panel gets. |
+| `notch_width_adjust` | `0.0` | -40 to 80 points, in steps of 1 | Added to the notch width macOS reports, on a screen that has a notch. |
+| `notch_height_adjust` | `0.0` | -10 to 20 points, in steps of 1 | Added to the menu bar height macOS reports. The pill is never lower than 22 points. |
+| `text_size` | `13.0` | 11 to 16 points, in steps of 0.5 | Text size in the panel. |
+| `title_project` | `true` | on, off | Show the project before a session's name. |
+| `model_tag` | `false` | on, off | Show the AI model as a tag on the session's row. |
+| `show_subagents` | `true` | on, off | Show subagents: what each is doing, under its session. When off, the row only has a tag with how many are running. |
+| `click_to_jump` | `true` | on, off | A click on a session's row goes to the session. See "Going to a session". |
+| `idle_cleanup_minutes` | `120` | 30, 60, 120, 240, 480, 1440, or 0 for never | Forget quiet sessions after: a session with no waiting request is dropped when it has had no event for this many minutes. 0 means never. |
+| `reminder_minutes` | `0` | 0 for off, 1, 2, 3, 5, 10, 30, 60 | Minutes a request waits before the reminder sound (ST5). 0 means off. |
+| `long_task_minutes` | `2` | 1, 2, 3, 5, 10, 15, 20, 30 | Minutes of work after which a finished turn counts as a long task and plays the `finished_long` sound. A value below 1 counts as 1. |
+| `stall_minutes` | `5` | 0 for never, 2, 3, 5, 10, 15, 20, 30, 60 | Minutes a working session with no waiting request may send no event before it is marked as stalled. 0 means never. |
+| `sounds_on` | `true` | on, off | Sounds on. When off, no moment plays a sound. |
+| `volume` | `0.6` | 0 to 1, in steps of 0.05 | How loud every sound is played. A value outside 0 to 1 is brought to the nearer end. |
+| `sounds` | see ST3.2 | one sound name, or `Off`, per moment | The sound for each moment. |
+| `sound_set` | `2` | set by the app | See ST1.7. |
+| `quiet_hours` | `false` | on, off | No sounds during the quiet hours. |
+| `quiet_from` | `1320` (22:00) | a time of day, as minutes after midnight | Start of the quiet hours. Offered only while `quiet_hours` is on. |
+| `quiet_until` | `480` (08:00) | a time of day, as minutes after midnight | End of the quiet hours. Offered only while `quiet_hours` is on. |
+| `managed_agents` | empty | set by connecting and disconnecting | The agents whose hooks the app keeps installed. See "Agents and hooks". |
+| `auto_repair` | `true` | on, off | Put hooks back when another tool removes them. See "Agents and hooks". |
+| `cursor_answers` | `false` | on, off | Answer Cursor's command approvals in the panel. See "Agents and hooks". |
+| `native_approvals` | `false` | on, off | Leave approvals to the agent's own prompt; the panel only points at them. See "Agents and hooks". |
+| `shortcuts_on` | `true` | on, off | Use the global shortcuts (ST6). |
+
+- **ST2.2 Owned elsewhere.** The table says what each setting is for. The exact behaviour of the panel settings belongs to "Panel", of stalled and forgotten sessions to "Sessions", and of the agent settings to "Agents and hooks".
+- **ST2.3 Long task.** The work counted for `long_task_minutes` is the length of the turn without the time it spent waiting for the person. A turn is long only when that is more than the limit.
+
+## ST3. Sounds and moments
+
+- **ST3.1 Moments.** A moment is a kind of event a sound can be chosen for. There are eight. What makes each one happen in a session belongs to "Sessions".
+
+| Moment | Shown as | When | Default sound |
+|---|---|---|---|
+| `needs_you` | Needs you | An approval or a question is waiting | `Knock knock` |
+| `finished` | Finished | The agent completed its turn | `Done` |
+| `finished_long` | Long task finished | The same, after a long task (ST2.3) | `Big finish` |
+| `error` | Error | The turn failed | `Alarm chord` |
+| `prompt_sent` | Prompt sent | The person submitted a prompt | `Off` |
+| `session_start` | Session start | A new agent session appeared | `Off` |
+| `compacting` | Memory full | The agent is compacting its context by itself | `Wave` |
+| `reminder` | Reminder | Something has been waiting for the person a while (ST5) | `Knock knock` |
+
+- **ST3.2 The app's own sounds.** Five sounds are part of the program: `Done` (`done.wav`), `Big finish` (`big-finish.wav`), `Knock knock` (`knock-knock.wav`), `Alarm chord` (`alarm-chord.wav`) and `Wave` (`wave.wav`). Before one is played it is written to the folder `code-alert-sounds` in the person's temporary folder, unless the same bytes are already there.
+- **ST3.3 The Mac's sounds.** Fourteen of macOS's alert sounds are offered: `Basso`, `Blow`, `Bottle`, `Frog`, `Funk`, `Glass`, `Hero`, `Morse`, `Ping`, `Pop`, `Purr`, `Sosumi`, `Submarine`, `Tink`. Such a name is played from `/System/Library/Sounds/NAME.aiff`.
+- **ST3.4 Finding a sound by name.** A name is looked up among the app's own sounds first, then as a file of ST3.3. An empty name, `Off`, a name containing `/` or `..`, and a name for which no file exists give no sound. The person cannot choose a sound file of their own: a name never leads outside the app's own sounds and `/System/Library/Sounds`.
+- **ST3.5 Sound files.** Every file in `app/assets/sounds` is a WAV file with one channel, 16 bits and 44,100 samples a second. Each starts with at least 80 ms of silence and ends with at least 300 ms of silence, so a player that garbles the first instant or drops the last one does not clip the sound.
+- **ST3.6 The recipe.** `python3 scripts/make-sounds.py FOLDER`, run from `app`, computes all five sounds and writes them to FOLDER with that silence at both ends. The files in `app/assets/sounds` are the ones the app plays.
+
+## ST4. Playing a sound
+
+- **ST4.1 When nothing plays.** A moment plays nothing when `sounds_on` is off, during the quiet hours (ST4.3), when its entry in `sounds` is missing or gives no sound (ST3.4), or when the app was started to make a picture.
+- **ST4.2 Once.** The same moment coming again within 900 milliseconds plays nothing the second time. Two different moments are not held apart.
+- **ST4.3 Quiet hours.** With `quiet_hours` on, the quiet hours run from `quiet_from` up to but not including `quiet_until`, by the Mac's local time of day. When `quiet_from` is the later of the two, the range crosses midnight. When both are equal there are no quiet hours.
+- **ST4.4 How it is played.** The engine picks the file and the volume and hands both to the front end with its next snapshot. The front end plays the file through macOS's sound player at that volume. Each sound is handed over once, and one sound does not wait for or stop another.
+- **ST4.5 Trying a sound.** The play button beside a moment in the Settings window plays that moment's chosen sound at the current volume. Choosing a different sound for a moment plays the new one the same way. Both play even when `sounds_on` is off or it is the quiet hours. `Off` plays nothing.
+- **ST4.6 Switching sounds off quickly.** The speaker button in the open panel and the "Sounds" entry in the menu bar item's menu each flip `sounds_on` and save.
+
+## ST5. Reminders
+
+- **ST5.1 When.** With `reminder_minutes` above 0, a request that has been on its session's card for at least that many minutes plays the `reminder` moment. The time counts from when the request took the card, so a request queued behind another starts counting when its turn comes.
+- **ST5.2 Once per request.** A request is reminded about once. There is no repeat, however long it goes on waiting.
+- **ST5.3 Checked each second.** Waiting requests are checked at most once a second. Several requests that come due in the same check play one sound.
+- **ST5.4 Same rules as any moment.** The reminder is held back by everything in ST4.1. A request whose reminder was held back that way still counts as reminded.
+- **ST5.5 From the agent.** The `reminder` moment is also played when an agent itself reports that it is idle and waiting for input, whatever `reminder_minutes` says. See "Sessions".
+
+## ST6. Global shortcuts
+
+- **ST6.1 The four shortcuts.** A global shortcut is a key combination that works from any app. There are four, and their keys are fixed:
+
+| Keys | Name sent to the engine | What it does |
+|---|---|---|
+| Control-Option-Space | `toggle` | Opens or closes the panel. |
+| Control-Option-Y | `allow` | The Allow shortcut. See "Approvals". |
+| Control-Option-N | `deny` | The Deny shortcut. See "Approvals". |
+| Control-Option-J | `jump` | Goes to the first session in the list. See "Going to a session". |
+
+- **ST6.2 Claimed only when needed.** The `toggle` and `jump` shortcuts are claimed while `shortcuts_on` is on. The `allow` and `deny` shortcuts are claimed only while `shortcuts_on` is on and some session's current request is an approval or a plan; the rest of the time those keys are left to other apps. A shortcut that is no longer wanted is released at once.
+- **ST6.3 No permission.** The shortcuts are claimed through macOS's hot key service, which needs no permission from the person. When macOS refuses a key, because another app holds it, that shortcut does nothing and the claim is tried again each time the engine reports.
+- **ST6.4 Not for pictures.** No shortcut is claimed when the app was started to make a picture.
+- **ST6.5 Decided in the engine.** A press only tells the engine which shortcut it was. What it does, and every guard on an answer, is decided there.
+
+## ST7. The Settings window
+
+- **ST7.1 Opening.** "Settings" in the menu bar item's menu, the settings button in the open panel and "Choose…" on the first-run card each open the window, titled "Code Alert Settings". Opening it makes Code Alert the active app and reads each agent's connection status afresh. One window exists at a time; opening it again brings it forward.
+- **ST7.2 At once.** Every change takes effect and is saved at once (ST1.4, ST1.5). There is no Save or Cancel.
+- **ST7.3 Agents tab.** Lists the supported agents found on this Mac with their connection status, and offers Connect, Disconnect, Repair or Try Again for each, "Connect All", and "Remove Everything Code Alert Added…", which asks first. Holds the `auto_repair`, `native_approvals` and `cursor_answers` switches. See "Agents and hooks". This is the tab the window opens on.
+- **ST7.4 Panel tab.** Holds `max_width`, `max_height`, `text_size`; `expand_on_hover`, `hover_delay`, `collapse_on_leave`, `expand_for_attention`, `expand_when_done`, `done_dwell`, `smart_suppression`, `hide_when_idle`; `click_to_jump`, `title_project`, `model_tag`, `show_subagents`, `idle_cleanup_minutes`; `notch_width_adjust` and `notch_height_adjust`.
+- **ST7.5 Sounds tab.** Holds `sounds_on` and `volume`; one row per moment with a list to choose from (`Off`, the app's own sounds, the Mac's sounds) and a play button (ST4.5); `quiet_hours` with `quiet_from` and `quiet_until`; and `reminder_minutes`, `long_task_minutes` and `stall_minutes`.
+- **ST7.6 Shortcuts tab.** Holds the `shortcuts_on` switch and lists the four shortcuts of ST6.1. The keys cannot be changed.
+- **ST7.7 About tab.** Shows the version and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".

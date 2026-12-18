@@ -1,0 +1,66 @@
+# code-alert
+
+A panel at the top of the screen that shows what your coding agents are doing.
+
+## Layout
+
+- `app/` is the Rust core, a library with no drawing in it: the sessions, the
+  socket the agents report to, the hook installer, and `engine.rs`, which
+  decides what the panel shows and applies every guard on an answer. `ffi.rs`
+  offers the engine as a few C calls that take and return JSON. The
+  `code-alert-bridge` helper that agents' hooks run is built here too.
+- `mac/` is the app: a Swift package (AppKit panel, SwiftUI views) that links
+  the Rust library. It draws what the engine's snapshot says and sends back
+  what was clicked; it makes no decisions about answers.
+- `docs/temper/specs/` says what the app must do, one file per area, with
+  numbered rules. Change the spec with the code.
+
+## Build, run, test
+
+- Native app: `sh mac/scripts/build.sh` builds `mac/dist/Code Alert.app`
+  (`--no-app` stops at `mac/.build/release/code-alert`).
+- Rust tests: `cd app && cargo test`. The bridge tests open a socket, which a
+  sandboxed shell refuses.
+- Pictures without touching the desktop or real files:
+  `mac/.build/release/code-alert --screenshot FILE [--demo asks|cut|calm|busy|solo|empty] [--closed]`
+  and `--settings-shot FILE [--tab agents|panel|sounds|shortcuts|about]`.
+- A recording of the real panel, for the README's film (test builds only):
+  `sh docs/video/record/run.sh`, then `sh docs/video/record/encode.sh`. It runs
+  the real engine and views in a throwaway home folder and saves frames; see
+  `mac/Sources/CodeAlert/Film.swift`. The film itself is the HyperFrames project
+  in `docs/video/`.
+- A live run that touches nothing real: set `HOME` to a throwaway folder.
+  `CODE_ALERT_DEBUG=1` logs what the panel does; `CODE_ALERT_EXIT_AFTER=N`
+  quits after N seconds.
+- The build script also builds the `code-alert-bridge` helper and puts it in
+  the app beside the main program; the app installs it for the agents' hooks.
+- `swift build` by itself only links after the Rust library has been built
+  (the script does both), and it needs to write outside what a sandboxed
+  shell allows.
+
+## Conventions
+
+- Every decision about an answer lives in Rust (`engine.rs`, `model.rs`,
+  `respond.rs`). The Swift side reports where cards are on screen and what
+  was clicked, and draws the snapshot it gets back. Do not move a guard into
+  Swift, and do not let Swift send an answer the engine has not checked.
+- The panel must never make Code Alert the active app or keep the keyboard.
+  It is a non-activating panel; only a text box takes the keyboard, and it is
+  handed back when the panel closes.
+- Use what macOS offers in public (panel levels, tracking areas,
+  notifications) before polling or private calls. The panel's level is set
+  after `isFloatingPanel`, which would otherwise reset it to below the menu bar.
+- Hooks for testing (self-clicks, self-pressed shortcuts) go inside
+  `#if DEBUG`, never behind an environment variable alone: one that can
+  answer an approval must not exist in a release build.
+- Values a session reports (pane ids, server addresses) are checked before
+  they are passed to another program, and the program to run is never taken
+  from them. See `jump.rs`.
+- The app's look is its own. Do not copy another app's icons or layout.
+
+## Setup notes
+
+- When scaffolding a framework into this repo (e.g. `create-next-app`),
+  scaffold into a temporary folder and copy the files in. **Merge** the
+  framework's `.gitignore` into the existing one instead of replacing it, and
+  keep this file: fold any agent guidance the framework generates into it.
