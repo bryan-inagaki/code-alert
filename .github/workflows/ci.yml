@@ -1,6 +1,6 @@
-# Checks every pull request, and main after each merge: the Rust tests, then a full build of the
-# app. It tests only. It holds no signing identity, notary profile or update key, and it publishes
-# nothing; a release is still made by hand (mac/scripts/build.sh, then release.sh).
+# Checks every pull request, and main after each merge. It tests only. It holds no signing
+# identity, notary profile or update key, and it publishes nothing; a release is still made by
+# hand (mac/scripts/build.sh, then release.sh).
 name: CI
 
 on:
@@ -8,7 +8,7 @@ on:
   push:
     branches: [main]
 
-# The job can read the code and nothing else.
+# The jobs can read the code and nothing else.
 permissions:
   contents: read
 
@@ -18,29 +18,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test-and-build:
-    name: Test and build
-    # The app needs macOS 15 and Swift 6 (mac/Package.swift).
-    runs-on: macos-15
-    timeout-minutes: 30
+  # The quick answer: the Rust core's tests, on a Linux runner, which starts in seconds.
+  rust-tests:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       # Held to one exact commit (v7.0.1), so a moved tag cannot change what runs here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - run: cd app && cargo test --locked
 
+  # The same tests on the system the app runs on, then a full build of the app. Without a signing
+  # identity the script signs for the runner only and stops before notarising, so this proves the
+  # Rust library, the Swift app and the bundle all still build. Mac runners can be slow to start.
+  mac-build:
+    name: Mac tests and build
+    # The app needs macOS 15 and Swift 6 (mac/Package.swift).
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Rust tests
         run: cd app && cargo test --locked
-
-      # Without a signing identity the script signs for the runner only and stops before
-      # notarising, so this proves the Rust library, the Swift app and the bundle all still build.
       - name: Build the app
         run: sh mac/scripts/build.sh
-
-  # A passing test of whether this account is given any hosted runner. Removed before merging.
-  runner-probe:
-    name: Runner probe (temporary)
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - run: echo "A hosted Linux runner picked this up."
