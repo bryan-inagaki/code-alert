@@ -118,6 +118,23 @@ final class Updater: NSObject, SPUUserDriver, SPUUpdaterDelegate {
                 return "Info.plist has no \(key)"
             }
         }
+        // The settings that keep the update key the only lock (build.sh): a signed feed naming this
+        // app, the archive checked before unpacking, no archive taken on its Developer ID alone,
+        // and never a fallback to an unsigned feed (an expiry of exactly 0).
+        let required: [(String, Bool)] = [
+            ("SURequireSignedFeed", true), ("SURequireFeedBundleIdentifier", true),
+            ("SUVerifyUpdateBeforeExtraction", true), ("SUAllowsKeyRotationBeforeExtraction", false),
+        ]
+        for (key, wanted) in required {
+            guard let value = bundle.object(forInfoDictionaryKey: key) as? NSNumber, value.boolValue == wanted else {
+                return "Info.plist does not set \(key) to \(wanted)"
+            }
+        }
+        guard let expiry = bundle.object(forInfoDictionaryKey: "SUSignedFeedFailureExpirationInterval") as? NSNumber,
+            expiry.doubleValue == 0
+        else {
+            return "Info.plist does not set SUSignedFeedFailureExpirationInterval to 0"
+        }
         // (2) Signed with a Developer ID: not ad hoc, not unsigned.
         guard developerIDSigned() else { return "not signed with a Developer ID" }
         // (3) Not on a read-only volume, not moved by macOS to a randomised place.

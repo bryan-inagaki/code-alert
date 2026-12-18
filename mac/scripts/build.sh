@@ -104,9 +104,15 @@ if [ -n "$UPDATE_KEY" ]; then
   fi
   # With the key, the feed itself must be signed with it too (Settings ST8.11): Sparkle then reads
   # no feed that is not. It must also name this app's bundle id (release.sh writes it), so a feed
-  # signed with the same key for another app is refused.
+  # signed with the same key for another app is refused. Sparkle 2.11 otherwise falls back to an
+  # unsigned feed 20 days after the first failure; an expiry of exactly 0 turns that off for good
+  # (SUAppcastDriver.m: a zero interval means it can never recover), and with a signed feed it also
+  # turns off taking an archive that fails the key because its Developer ID team matches
+  # (SUHost.m allowsKeyRotationBeforeExtraction), which is also switched off by name.
   /usr/libexec/PlistBuddy -c "Add :SUFeedURL string $FEED" -c "Add :SUPublicEDKey string $UPDATE_KEY" \
     -c "Add :SURequireSignedFeed bool true" -c "Add :SURequireFeedBundleIdentifier bool true" \
+    -c "Add :SUSignedFeedFailureExpirationInterval real 0" \
+    -c "Add :SUAllowsKeyRotationBeforeExtraction bool false" \
     "$APP/Contents/Info.plist"
 else
   echo "No update key in $KEY_FILE: this copy cannot install updates from the app; it will offer the release page." >&2

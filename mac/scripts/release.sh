@@ -55,6 +55,15 @@ check_app() {
     || fail "$2 has no SUFeedURL in its Info.plist, so it could not install updates. Add mac/scripts/update-key.pub and build again."
   [ -n "$(read_key SUPublicEDKey)" ] \
     || fail "$2 has no SUPublicEDKey in its Info.plist, so it could not install updates. Add mac/scripts/update-key.pub and build again."
+  # The settings that keep the update key the only lock (build.sh): a signed feed for this app,
+  # no fallback to an unsigned one, no archive taken on its Developer ID alone.
+  for setting in SURequireSignedFeed=true SURequireFeedBundleIdentifier=true \
+    SUVerifyUpdateBeforeExtraction=true SUAllowsKeyRotationBeforeExtraction=false; do
+    [ "$(read_key "${setting%%=*}")" = "${setting#*=}" ] \
+      || fail "$2 does not have ${setting%%=*} set to ${setting#*=} in its Info.plist; build it again."
+  done
+  read_key SUSignedFeedFailureExpirationInterval | grep -Eqx '0(\.0*)?' \
+    || fail "$2 does not have SUSignedFeedFailureExpirationInterval set to 0 in its Info.plist; build it again."
   codesign --verify --strict --deep "$1" 2>/dev/null || fail "$2 is not validly signed."
   xcrun stapler validate "$1" >/dev/null 2>&1 || fail "$2 is not notarised (no valid stapled ticket)."
 }
