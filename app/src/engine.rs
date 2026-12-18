@@ -572,7 +572,7 @@ pub struct Config {
     /// "live" (the real thing), "samples" (the real thing plus made-up sessions) or "demo" (made-up sessions only,
     /// nothing read or written).
     pub mode: String,
-    /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy" or "solo".
+    /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy", "solo", "empty" or "setup-" and a step name.
     pub demo: String,
     /// Open the panel once at the start. The app asks for this when a person started it.
     pub greet: bool,
@@ -672,7 +672,11 @@ impl Engine {
                 _ => demo_store(now),
             };
             // A demo reads and writes nothing, so any folder will do for its home.
-            return Ok(Self::with(false, paths::real_home().unwrap_or_default(), Settings::default(), store, None, now));
+            let mut engine = Self::with(false, paths::real_home().unwrap_or_default(), Settings::default(), store, None, now);
+            if let Some(step) = config.demo.strip_prefix("setup-").and_then(|n| SETUP_STEPS.iter().position(|s| *s == n)) {
+                engine.show_setup_picture(step, now);
+            }
+            return Ok(engine);
         }
         let home = paths::real_home().ok_or("Code Alert needs a home folder (HOME is not set), so it has nowhere safe to keep its files.")?;
         let settings = Settings::load(&paths::settings_path(&home));
@@ -747,6 +751,20 @@ impl Engine {
             tour: None,
             tour_asked: 0,
         }
+    }
+
+    /// A picture of setup at `step` (PN14.12): the panel open and kept, no session but the tour's,
+    /// and two agents made up as found and not connected. Nothing is read, written or played.
+    fn show_setup_picture(&mut self, step: usize, now: Instant) {
+        self.store = Store::default();
+        self.statuses = ["claude", "codex"].into_iter().filter_map(|id| agents::find(id)).map(|a| (a.id, Status::Missing)).collect();
+        self.set_step(Some(step), now);
+        if let Some(mut tour) = self.tour {
+            self.enter_tour_part(&mut tour, TourPart::Asks, now);
+            self.tour = Some(tour);
+        }
+        self.force_open(true, now);
+        self.kept = true;
     }
 
     /// Opens or closes the panel outright (for pictures of it).
@@ -3805,5 +3823,70 @@ mod setup_tests {
                 assert!(snap.setup.is_none() && !snap.open, "{finish:?} kept {kept}");
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Pictures of each step (PN14.12, PN13.2)
+    // ------------------------------------------------------------------
+
+    fn picture(name: &str) -> Engine {
+        let config = Config { mode: "demo".into(), demo: name.into(), greet: false };
+        Engine::start(&config, Arc::new(|| {})).unwrap()
+    }
+
+    #[test]
+    fn a_setup_picture_shows_the_open_panel_at_its_step_and_asks_for_no_sound() {
+        let now = Instant::now();
+        for (i, name) in SETUP_STEPS.iter().enumerate() {
+            let mut e = picture(&format!("setup-{name}"));
+            let snap = e.update(Input::default(), now);
+            let setup = snap.setup.as_ref().unwrap_or_else(|| panic!("{name}: setup in the snapshot"));
+            assert_eq!((setup.step, setup.number, setup.count, setup.aside), (*name, i + 1, 5, false));
+            assert!(snap.open, "{name}: open");
+            assert!(snap.sounds.is_empty(), "{name}: no sound");
+            assert!(!snap.settings.onboarded, "{name}");
+        }
+    }
+
+    #[test]
+    fn the_connect_picture_lists_two_made_up_agents_as_found_and_not_connected() {
+        let mut e = picture("setup-connect");
+        let snap = e.update(Input::default(), Instant::now());
+        let agents = snap.setup.unwrap().agents.unwrap();
+        assert_eq!(agents.len(), 2);
+        assert!(agents.iter().all(|a| a.status == "missing" && a.note.is_none()));
+        assert!(snap.sessions.is_empty());
+    }
+
+    #[test]
+    fn the_tour_picture_has_the_tour_session_alone_at_asks_with_its_request_on_the_card() {
+        let mut e = picture("setup-tour");
+        let snap = e.update(Input::default(), Instant::now());
+        let setup = snap.setup.as_ref().unwrap();
+        assert_eq!((setup.part, setup.caption), (Some("asks"), Some(ASKS)));
+        assert_eq!(snap.sessions.len(), 1);
+        let card = tour_card(&snap).expect("the tour's session");
+        assert!(card.pending.is_some());
+    }
+
+    #[test]
+    fn the_other_setup_pictures_list_no_session() {
+        for name in ["welcome", "connect", "sounds", "behaviour"] {
+            let mut e = picture(&format!("setup-{name}"));
+            assert!(e.update(Input::default(), Instant::now()).sessions.is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn the_older_demo_names_show_no_setup_and_the_same_sessions_as_before() {
+        for name in ["asks", "calm", "busy", "solo", "empty", "cut", "", "setup", "setup-nonsense"] {
+            let mut e = picture(name);
+            let snap = e.update(Input::default(), Instant::now());
+            assert!(snap.setup.is_none(), "{name}");
+            assert!(!snap.open, "{name}");
+        }
+        assert!(picture("empty").update(Input::default(), Instant::now()).sessions.is_empty());
+        assert_eq!(picture("busy").update(Input::default(), Instant::now()).sessions.len(), 10);
+        assert!(!picture("setup-nonsense").update(Input::default(), Instant::now()).sessions.is_empty(), "falls through to the samples");
     }
 }
