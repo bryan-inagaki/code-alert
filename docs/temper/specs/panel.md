@@ -191,6 +191,7 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
 
   When aside ends with a kept panel open, it is "not aside" again and stays open. Closed, setup keeps its step, and the pill says `Set up` (PN2.11) when no session is listed. Opening the panel again by any route shows the step.
 - **PN14.12 Pictures.** In demo mode the demo names `setup-welcome`, `setup-connect`, `setup-sounds`, `setup-behaviour` and `setup-tour` show the open panel at that step with no session but the tour's, two agents listed as found and not connected in `connect`, and the tour at `asks`. Nothing is read or written.
+- **PN14.13 Steady.** For 1 second after setup stops being aside, the engine ignores `connect`, `connect_all`, `setup_next`, `setup_back` and `setup_skip` while setup is running: the step has just taken the place of a card, and a click aimed at that card, or the second click of a double click, must not connect an agent or move the step. It is the same guard as a card's (Approvals AP2). At any other time, and when setup is not running, those actions are taken at once.
 
 **Must do:**
 
