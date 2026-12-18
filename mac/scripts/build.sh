@@ -141,17 +141,20 @@ codesign --force --options runtime --timestamp --sign "$CODE_ALERT_SIGN_IDENTITY
 codesign --verify --strict --deep "$APP"
 
 ZIP="$ROOT/dist/Code-Alert-$VERSION.zip"
+# The zip carries no extended attributes: ditto would otherwise pack each one as a "._name" file
+# beside the real one, and a tool that unpacks those as plain files (unzip, some archive apps)
+# leaves them inside the app, which breaks its signature and makes macOS refuse it.
 rm -f "$ZIP"
 if [ -z "$CODE_ALERT_NOTARY_PROFILE" ]; then
   echo "Built and signed $APP. It is not notarised (no CODE_ALERT_NOTARY_PROFILE), so other Macs will still warn about it."
   exit 0
 fi
-ditto -c -k --keepParent "$APP" "$ZIP"
+ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
 xcrun notarytool submit "$ZIP" --keychain-profile "$CODE_ALERT_NOTARY_PROFILE" --wait
 xcrun stapler staple "$APP"
 # The zip to hand out holds the app with Apple's ticket attached.
 rm -f "$ZIP"
-ditto -c -k --keepParent "$APP" "$ZIP"
+ditto -c -k --norsrc --noextattr --keepParent "$APP" "$ZIP"
 spctl --assess --type execute "$APP"
 echo "Built, signed and notarised $APP"
 echo "To share: $ZIP"
