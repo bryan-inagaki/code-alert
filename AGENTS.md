@@ -9,9 +9,12 @@ A panel at the top of the screen that shows what your coding agents are doing.
   decides what the panel shows and applies every guard on an answer. `ffi.rs`
   offers the engine as a few C calls that take and return JSON. The
   `code-alert-bridge` helper that agents' hooks run is built here too.
+  `update.rs` holds the look for a newer version and the fixed addresses for
+  an install.
 - `mac/` is the app: a Swift package (AppKit panel, SwiftUI views) that links
-  the Rust library. It draws what the engine's snapshot says and sends back
-  what was clicked; it makes no decisions about answers.
+  the Rust library and Sparkle. It draws what the engine's snapshot says and
+  sends back what was clicked; it makes no decisions about answers.
+  `Updater.swift` drives Sparkle on the engine's word and decides nothing.
 - `docs/temper/specs/` says what the app must do, one file per area, with
   numbered rules. Change the spec with the code.
 
@@ -34,6 +37,11 @@ A panel at the top of the screen that shows what your coding agents are doing.
   quits after N seconds.
 - The build script also builds the `code-alert-bridge` helper and puts it in
   the app beside the main program; the app installs it for the agents' hooks.
+- The build fetches the Sparkle package (one exact version, in `Package.swift`
+  and `Package.resolved`) and copies `Sparkle.framework` into the app.
+  `sh mac/scripts/release.sh` turns the notarised zip into the signed
+  `appcast.xml`; it publishes nothing. It signs with the update key in the
+  releaser's Keychain; the public half is `mac/scripts/update-key.pub`.
 - `swift build` by itself only links after the Rust library has been built
   (the script does both), and it needs to write outside what a sandboxed
   shell allows.
@@ -57,9 +65,17 @@ A panel at the top of the screen that shows what your coding agents are doing.
   they are passed to another program, and the program to run is never taken
   from them. See `jump.rs`.
 - The app's look is its own. Do not copy another app's icons or layout.
-- The app's one request to the network is the look for a newer version (`update.rs`; Settings spec
-  ST8): a fixed address, nothing sent with it, and nothing from the answer used but a version
-  number. Do not add another request, or send anything about the person or their sessions.
+- The app asks the network for two things (`update.rs`; Settings spec ST8). The
+  look for a newer version: a fixed address, nothing sent with it, and nothing
+  from the answer used but a version number. And, only after a click on
+  Install, the feed (`appcast.xml`) and the archive, from this project's GitHub
+  releases. Nothing about the person, their sessions or their Mac is sent with
+  either. Do not add another request.
+- The engine gives every go-ahead for an install (`update_install`,
+  `fetch_update`, `download_update`, `relaunch_update`, `cancel_update`).
+  `Updater.swift` does what the snapshot says and reports back; it never looks
+  for a version by itself, shows no window, and does not start in a picture, a
+  recording or a demo. The update key's private half is never in the repo.
 
 ## Setup notes
 

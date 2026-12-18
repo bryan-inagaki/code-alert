@@ -112,4 +112,7 @@ Each project term, defined once. A rule that needs more detail gives it where th
 
 - **Look:** one request for the number of the latest released version (Settings ST8).
 - **News:** a newer version that is known, until an answer says otherwise.
-- **Update notice:** the box at the bottom of the open panel that names a newer version, with `Later` and `Get it`. It is not a card.
+- **Update notice:** the box at the bottom of the open panel that names a newer version, with `Later` and `Install` or `Get it`, and while a version is being installed its progress. It is not a card.
+- **Updater:** the Sparkle framework inside the app, used only to fetch, check and put in place a version the person asked to install (Settings ST8.9).
+- **Feed:** `appcast.xml`, the file attached to a release that names its version and its archive's address, length and signature, and is itself signed with the update key (Settings ST8.15).
+- **Update key:** the key pair that signs archives and the feed; its public half is built into the app, its private half stays with the person who releases.

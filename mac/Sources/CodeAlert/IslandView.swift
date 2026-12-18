@@ -290,41 +290,99 @@ struct IconButton: View {
     }
 }
 
-/// A newer version is out (Shell MA18.2): where to get it, or put it off until a still newer one.
-/// It belongs to no session. Its buttons are drawn like the panel's others and take no keyboard.
+/// A newer version is out (Shell MA18.2): install it, get it from the page, or put it off until a
+/// still newer one; while it installs, how far it is, with Cancel. It belongs to no session. Its
+/// buttons are drawn like the panel's others and take no keyboard.
 struct UpdateNotice: View {
     @ObservedObject var model: AppModel
     let update: UpdateNote
 
+    private var installing: Bool { update.state == "downloading" || update.state == "ready" }
+
+    private var title: String {
+        switch update.state {
+        case "downloading", "ready": return "Installing \(update.version)"
+        case "failed": return "Couldn't install \(update.version)"
+        default: return "Update available"
+        }
+    }
+
+    private var detail: String {
+        switch update.state {
+        case "downloading": return update.part.map { "Downloading… \($0)%" } ?? "Downloading…"
+        case "ready": return "Ready. Restarts when nothing is waiting on you."
+        case "failed": return "Get it from the download page."
+        default: return "Version \(update.version) · you have \(update.current)"
+        }
+    }
+
     var body: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(Ink.work)
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Update available")
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(Ink.text)
-                Text("Version \(update.version) · you have \(update.current)")
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(Ink.dim)
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                Circle()
+                    .fill(Ink.work)
+                    .frame(width: 7, height: 7)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Ink.text)
+                    Text(detail)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Ink.dim)
+                }
+                .lineLimit(1)
+                Spacer(minLength: 8)
+                if installing {
+                    Button("Cancel") { model.send("update_cancel") }
+                        .buttonStyle(QuietButtonStyle())
+                        .help("Stop, and keep this version")
+                } else {
+                    Button("Later") { model.send(["t": "update_later", "version": update.version]) }
+                        .buttonStyle(QuietButtonStyle())
+                        .help("Hide this until a newer version comes out")
+                    // After a failed install only the page is offered (Settings ST8.13).
+                    if update.install && update.state != "failed" {
+                        Button("Install") { model.send(["t": "update_install", "version": update.version]) }
+                            .buttonStyle(PillButtonStyle(fill: Ink.work, text: Ink.ink))
+                            .help("Download Code Alert \(update.version) and restart into it")
+                    } else {
+                        Button("Get it") {
+                            if let page = URL(string: update.url) { NSWorkspace.shared.open(page) }
+                        }
+                        .buttonStyle(PillButtonStyle(fill: Ink.work, text: Ink.ink))
+                        .help("Open the download page for Code Alert \(update.version)")
+                    }
+                }
             }
-            .lineLimit(1)
-            Spacer(minLength: 8)
-            Button("Later") { model.send(["t": "update_later", "version": update.version]) }
-                .buttonStyle(QuietButtonStyle())
-                .help("Hide this until a newer version comes out")
-            Button("Get it") {
-                if let page = URL(string: update.url) { NSWorkspace.shared.open(page) }
+            if update.state == "downloading" {
+                UpdateBar(part: update.part)
             }
-            .buttonStyle(PillButtonStyle(fill: Ink.work, text: Ink.ink))
-            .help("Open the download page for Code Alert \(update.version)")
         }
         .padding(.leading, 12)
         .padding(.trailing, 9)
         .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 11).fill(Ink.card))
         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Ink.work.opacity(0.35), lineWidth: 1))
+    }
+}
+
+/// The thin bar under a download, filled to how far it is (Shell MA18.2).
+struct UpdateBar: View {
+    let part: Int?
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Ink.line)
+                Capsule()
+                    .fill(Ink.work)
+                    .frame(width: geo.size.width * CGFloat(min(max(part ?? 0, 0), 100)) / 100)
+            }
+        }
+        .frame(height: 3)
+        .padding(.leading, 17)
+        .padding(.trailing, 3)
+        .accessibilityLabel(part.map { "Downloaded \($0) percent" } ?? "Downloading")
     }
 }
 

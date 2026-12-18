@@ -127,6 +127,8 @@ Sessions started from T3 Code show up like any other. Clicking one brings T3 Cod
 
 **[Download the latest release](https://github.com/bryan-inagaki/code-alert/releases/latest)**, unzip it, and move **Code Alert** to your Applications folder. It needs macOS 15 or later. The app is signed and notarised, so it opens without a warning.
 
+From the next version on, when a newer version is out, the panel says so and offers **Install**. Nothing is downloaded or installed until you click it, and Code Alert never asks for a password (macOS may still ask, in the rare case where the app's permissions changed since it started). If a copy can't update itself (it runs from a disk image, or you can't write to its folder), the button opens the release page instead. Copies of 0.2.0 and older can't install from the panel, so they need one more download by hand.
+
 Or build it yourself, with [Rust](https://rustup.rs) and Xcode with Swift 6:
 
 ```sh
@@ -171,7 +173,7 @@ A tool that can approve a command on your behalf should say exactly what it does
 |---|---|
 | **Hooks** | Connecting an agent adds entries to that agent's own settings file that call a small helper. The file is backed up first. Disconnecting removes those entries and nothing else. |
 | **Its own files** | Settings, backups, the helper's launcher and a local socket live in `~/.code-alert`. Delete that folder and the app, and it is gone. |
-| **The network** | Nothing about you or your sessions leaves your Mac. The agents talk to the app over a socket in your home folder. No account, no server, no telemetry. The one thing the app fetches is the number of the latest version, from GitHub, once a day, so it can tell you about an update; it sends nothing with that request, and a switch in Settings turns it off. |
+| **The network** | Nothing about you or your sessions leaves your Mac. The agents talk to the app over a socket in your home folder. No account, no server, no telemetry. The app asks GitHub for the number of the latest version once a day, so it can tell you about an update; a switch in Settings turns that off. Only after you click **Install** does it fetch the update itself, from this project's GitHub releases. Nothing about you, your sessions or your Mac is sent with any of these requests. |
 | **When it is not running** | A hook costs one file check, and your agent behaves as if Code Alert were not installed. |
 | **Answers** | An answer goes only to the exact request that was on the card. A request too large to show in full cannot be allowed from the panel, only denied or handed back to the terminal. |
 

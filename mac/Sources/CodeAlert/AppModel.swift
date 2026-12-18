@@ -81,15 +81,14 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
     private var scheduled = false
     private var playing: [NSSound] = []
+    /// The updater, in a live copy a person started and in no other (Shell MA19.1).
+    var updater: Updater?
 
     init() {
         guard let first = AppModel.ask(AppModel.input(screen: screen, extra: [:])) else {
             fatalError("Code Alert's core did not answer.")
         }
-        var kept = first
-        kept.sounds = []
-        kept.check_update = nil
-        snap = kept
+        snap = AppModel.kept(first)
         schedule(first)
         // The first answer can already ask for a sound: the one for the app starting.
         for sound in first.sounds {
@@ -180,10 +179,9 @@ final class AppModel: ObservableObject {
         }
         let old = snap
         snapTime = Date()
-        // Things asked for once must not be asked for again by a later comparison.
-        var kept = new
-        kept.sounds = []
-        kept.check_update = nil
+        // The updater does what the engine says, and nothing when there is none (Shell MA19.3).
+        updater?.follow(new)
+        let kept = AppModel.kept(new)
         if kept != old {
             snap = kept
         }
@@ -193,6 +191,18 @@ final class AppModel: ObservableObject {
         cardReadable = cardReadable.filter { live.contains($0.key) }
         schedule(new)
         onSnapshot?(new, old)
+    }
+
+    /// The snapshot without what it asks for once, so that a later comparison does not ask again.
+    private static func kept(_ snapshot: Snapshot) -> Snapshot {
+        var kept = snapshot
+        kept.sounds = []
+        kept.check_update = nil
+        kept.fetch_update = nil
+        kept.download_update = false
+        kept.cancel_update = false
+        kept.relaunch_update = false
+        return kept
     }
 
     private func schedule(_ snapshot: Snapshot) {
