@@ -1,12 +1,20 @@
 #!/bin/sh
 # Says whether main is ready to be released (Shell MA15.9). Run it before the release build:
-#   sh mac/scripts/preflight.sh
+#   sh mac/scripts/preflight.sh            # a day's release
+#   sh mac/scripts/preflight.sh --urgent   # a fix that cannot wait for tomorrow
 #
 # It changes nothing: no file, no tag, no release. It reads this checkout and asks GitHub, through
 # the gh program, about this project's own checks and milestones. Every reason not to release is
 # printed, not only the first, and any one of them makes it exit with 1.
 set -u
 cd "$(dirname "$0")/../.."
+
+URGENT=no
+case "${1:-}" in
+  "") ;;
+  --urgent) URGENT=yes ;;
+  *) echo "Usage: sh mac/scripts/preflight.sh [--urgent]" >&2; exit 1 ;;
+esac
 
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' app/Cargo.toml | head -1)
 if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]{1,6}(\.[0-9]{1,6}){1,3}$'; then
@@ -83,11 +91,34 @@ if OPEN=$(gh api "repos/{owner}/{repo}/milestones?state=all&per_page=100" \
   --jq "[.[] | select(.title == \"$VERSION\")] | first | .open_issues" 2>/dev/null); then
   case "$OPEN" in
     0) yes "Nothing is left open in the milestone $VERSION." ;;
-    null | "") no "There is no milestone named $VERSION. Has the version in app/Cargo.toml been raised?" ;;
+    null | "") no "There is no milestone named $VERSION. Has 'Next release' been renamed to it, and the version in app/Cargo.toml raised?" ;;
     *) no "The milestone $VERSION still has $OPEN open." ;;
   esac
 else
   no "Could not ask GitHub about the milestone $VERSION."
+fi
+
+# People are asked to install each release, so there is at most one a day, by this Mac's clock.
+# --urgent is for the fix that cannot wait for tomorrow.
+if LAST=$(gh api "repos/{owner}/{repo}/releases?per_page=30" \
+  --jq '[.[] | select((.draft | not) and .published_at != null)] | sort_by(.published_at) | last | "\(.tag_name) \(.published_at)"' 2>/dev/null); then
+  LAST_TAG=${LAST%% *}
+  LAST_AT=${LAST#* }
+  if [ "$LAST" = "null null" ] || [ -z "$LAST" ]; then
+    yes "Nothing has been released yet."
+  elif SECONDS_AT=$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$LAST_AT" +%s 2>/dev/null); then
+    if [ "$(date -r "$SECONDS_AT" +%Y-%m-%d)" != "$(date +%Y-%m-%d)" ]; then
+      yes "Nothing has been released today (the last was $LAST_TAG)."
+    elif [ "$URGENT" = yes ]; then
+      yes "$LAST_TAG was released today, and --urgent says this one cannot wait."
+    else
+      no "$LAST_TAG was released today, and one release a day is the most. Wait for tomorrow, or pass --urgent for a fix that cannot wait."
+    fi
+  else
+    no "Could not read when $LAST_TAG was released."
+  fi
+else
+  no "Could not ask GitHub when the last release was."
 fi
 
 if [ "$PROBLEMS" -gt 0 ]; then

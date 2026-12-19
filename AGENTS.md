@@ -48,12 +48,21 @@ A panel at the top of the screen that shows what your coding agents are doing.
   green. The workflows hold no secret and publish nothing; keep it that way.
 - Before a release: `sh mac/scripts/preflight.sh` says whether `main` is ready
   (on `main`, nothing uncommitted, level with GitHub, no tag yet, `CI passed`
-  green, the version's milestone empty). It changes nothing.
-- A merge is not a release. Fixes and features merge to `main` as they are
-  finished, each in the GitHub milestone named after the version it will ship
-  in. The version in `app/Cargo.toml` is raised once, in its own pull request,
-  when that milestone is empty. Label a pull request `feature` or `bug` so the
-  release's notes can be drafted from it (`.github/release.yml`).
+  green, the version's milestone empty, nothing released today). It changes
+  nothing. `--urgent` is for a fix that cannot wait for tomorrow.
+- A merge is not a release. Changes merge to `main` as they are finished, and
+  a release is whatever `main` holds when it is made: at most one a day, on no
+  fixed day (Shell MA15.10). Put every pull request and issue in the GitHub
+  milestone `Next release`, and label a pull request `feature` or `bug` so the
+  release's notes can be drafted from it (`.github/release.yml`). Do not raise
+  the version in `app/Cargo.toml` in a pull request that does anything else:
+  it is raised once, in its own pull request, when a release is made, and
+  `Next release` is renamed to that version then.
+- A pull request that must not ship in the next release is opened as a draft,
+  and stays one until it may.
+- The maintainer approves every merge. An agent opens the pull request and
+  gets its checks green, then stops: it does not merge, and does not turn on
+  auto-merge, unless the maintainer has said to for that pull request.
 - `swift build` by itself only links after the Rust library has been built
   (the script does both), and it needs to write outside what a sandboxed
   shell allows.
