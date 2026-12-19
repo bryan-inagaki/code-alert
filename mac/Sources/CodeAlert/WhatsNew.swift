@@ -17,8 +17,8 @@ struct NewsWords {
         switch feature {
         case "own_sounds":
             NewsWords(
-                title: "Use your own sounds", text: "Drop a sound file on the pill and pick when it plays. Got one handy? Drop it here.",
-                example: "A sound file is dragged onto the pill, which opens, and is given to a moment.")
+                title: "Use your own sounds", text: "Drop a sound on the pill, then pick when it plays. Got one handy? Drop it here.",
+                example: "A sound file is dropped on the pill, which asks when to play it, and Finished is clicked.")
         case "working_sound":
             NewsWords(
                 title: "Hear your agents at work", text: "Give Working a sound and it plays as an agent starts. Tick Loop to keep it going until they’re all done.",
@@ -140,8 +140,11 @@ private struct Pointer: View {
         Image(systemName: "cursorarrow")
             .font(.system(size: 19, weight: .medium))
             .foregroundStyle(.black)
-            .shadow(color: .white, radius: 0.6)
-            .shadow(color: .white, radius: 0.6)
+            // The white edge of the Mac's own pointer, to be seen on black.
+            .shadow(color: .white, radius: 0.5)
+            .shadow(color: .white, radius: 0.5)
+            .shadow(color: .white, radius: 0.5)
+            .shadow(color: .white, radius: 0.5)
     }
 }
 
@@ -178,7 +181,7 @@ private struct AtWorkWave: View {
     }
 }
 
-/// A file is dragged onto the pill, the pill opens, and "Finished" is picked for it.
+/// A file is dropped on the pill, which then asks when to play it, and "Finished" is clicked.
 private struct DropExample: View {
     let still: Bool
     let middle: CGFloat
@@ -187,59 +190,99 @@ private struct DropExample: View {
 
     private static let shown = [("needs_you", "Knock knock"), ("finished", "Done"), ("error", "Alarm chord"), ("reminder", "Knock knock"), ("working", "Off"), ("keep", "Later")]
 
-    var body: some View {
-        // 0 the file lies there, 1 it is dragged, 2 it is over the pill, 3 the moments, 4 on one, 5 given, 6 all back
-        let over = frame == 2, open = (3...5).contains(frame), given = frame == 5
-        let size = open ? CGSize(width: 344, height: 158) : over ? CGSize(width: 264, height: 82) : CGSize(width: 206, height: 22)
-        // It goes right into the pill, and shrinks away there as it is let go.
-        let inPill = CGPoint(x: middle + 92, y: 48)
-        let file = (1...5).contains(frame) ? inPill : CGPoint(x: middle - 136, y: 148)
-        let pointer = switch frame {
-        case 0: CGPoint(x: middle - 128, y: 154)
-        case 1, 2, 3: CGPoint(x: middle + 100, y: 56)
-        case 4, 5: CGPoint(x: middle + 96, y: 76)
-        default: CGPoint(x: middle - 60, y: 190)
+    /// What happens, in order, and for how long. The file is let go first; the moment is picked after.
+    private enum Step: Int, CaseIterable {
+        case reach, grab, drag, over, drop, ask, aim, click, given, rest
+
+        var lasts: Double {
+            switch self {
+            case .reach: 1
+            case .grab: 0.25
+            // The pill opens a little before the file is there.
+            case .drag: 0.75
+            case .over: 1
+            case .drop: 0.4
+            case .ask: 0.9
+            case .aim: 0.95
+            case .click: 0.2
+            case .given: 2
+            case .rest: 0.9
+            }
         }
+    }
+
+    private var step: Step { Step(rawValue: frame) ?? .reach }
+
+    var body: some View {
+        let step = step
+        let tray = step == .over || step == .drop, open = (Step.ask.rawValue...Step.given.rawValue).contains(frame)
+        let size = open ? CGSize(width: 344, height: 158) : tray ? CGSize(width: 264, height: 82) : CGSize(width: 206, height: 22)
+        let home = CGPoint(x: middle - 130, y: 152)
+        let pointer = switch step {
+        case .reach, .grab: home
+        case .drag, .over, .drop, .ask: CGPoint(x: middle + 96, y: 52)
+        case .aim, .click, .given: CGPoint(x: middle + 60, y: 64)
+        case .rest: CGPoint(x: middle - 60, y: 192)
+        }
+        let held = step == .grab || step == .drag || step == .over || step == .drop
         ZStack(alignment: .topLeading) {
             SmallPill(size: size) {
                 AtWorkWave(still: still)
             } content: {
-                if over {
+                if tray {
                     Text("Drop to add “Marimba”")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(Ink.mint)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 14)
                         .frame(height: 48)
+                        .background(RoundedRectangle(cornerRadius: 9).fill(Ink.mint.opacity(step == .drop ? 0.25 : 0)))
                         .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(Ink.mint, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3])))
                         .padding(.horizontal, 10)
                         .padding(.top, 3)
                 } else if open {
-                    choices(given: given)
+                    choices(given: step == .given)
                 }
             }
             .position(x: middle, y: size.height / 2)
             .animation(still ? nil : .easeOut(duration: 0.3), value: size)
-            VStack(spacing: 3) {
-                Image(systemName: "waveform")
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundStyle(rgb(15, 159, 143))
-                    .frame(width: 34, height: 42)
-                    .background(RoundedRectangle(cornerRadius: 5).fill(.white))
-                if !over {
-                    Text("marimba.wav").font(.system(size: 11)).foregroundStyle(.white).fixedSize()
+            // Lying there, until it is picked up from this very place.
+            file(named: true)
+                .opacity(step == .reach || step == .rest ? 1 : 0)
+                .position(home)
+            // The pointer and the file it holds are one thing, so the two cannot drift apart.
+            ZStack {
+                if held {
+                    file(named: step == .grab || step == .drag)
+                        .scaleEffect(step == .drop ? 0.1 : 1)
+                        .opacity(step == .drop ? 0 : 1)
+                        .animation(still ? nil : .easeIn(duration: 0.3), value: step)
+                        .transition(.identity)
                 }
+                Pointer()
+                    .scaleEffect(step == .click ? 0.75 : 1, anchor: .topLeading)
+                    .animation(still ? nil : .easeOut(duration: 0.12), value: step == .click)
+                    .offset(x: 8, y: 6)
             }
-            .scaleEffect(open ? 0.2 : over ? 0.85 : 1)
-            .opacity(open ? 0 : 1)
-            .animation(still || frame == 6 ? nil : .easeIn(duration: 0.22), value: frame)
-            .position(file)
-            .animation(still || frame == 6 ? nil : .easeInOut(duration: 0.85), value: file)
-            Pointer()
-                .position(pointer)
-                .animation(still ? nil : .easeInOut(duration: frame == 4 ? 0.5 : 0.85), value: pointer)
+            .frame(width: 90, height: 70)
+            // Moved as a whole: without this the animations inside would each move their part at their own pace.
+            .geometryGroup()
+            .position(pointer)
+            .animation(still ? nil : .easeInOut(duration: 0.8), value: pointer)
         }
-        .modifier(Frames(frame: $frame, times: [0.9, 0.95, 0.8, 0.8, 0.9, 2, 1], still: still, best: 5))
+        .modifier(Frames(frame: $frame, times: Step.allCases.map(\.lasts), still: still, best: Step.given.rawValue))
+    }
+
+    /// The same size with and without its name, so that it stays put under the pointer.
+    private func file(named: Bool) -> some View {
+        Image(systemName: "waveform")
+            .font(.system(size: 17, weight: .semibold))
+            .foregroundStyle(rgb(15, 159, 143))
+            .frame(width: 32, height: 40)
+            .background(RoundedRectangle(cornerRadius: 5).fill(.white))
+            .overlay(alignment: .bottom) {
+                Text("marimba.wav").font(.system(size: 11)).foregroundStyle(.white).fixedSize().offset(y: 17).opacity(named ? 1 : 0)
+            }
     }
 
     private func choices(given: Bool) -> some View {
@@ -250,7 +293,7 @@ private struct DropExample: View {
                 .frame(height: 28)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible())], spacing: 5) {
                 ForEach(Self.shown, id: \.0) { key, sound in
-                    let lit = key == "finished" && frame >= 4
+                    let lit = key == "finished" && frame >= Step.aim.rawValue
                     HStack(spacing: 4) {
                         Text(moments.first { $0.first == key }.map { $0[1] } ?? "Just keep it").fontWeight(.semibold).foregroundStyle(Ink.text)
                         Spacer(minLength: 2)
