@@ -466,9 +466,8 @@ struct Listed {
     teammate: bool,
 }
 
-/// The list in the event that ends a turn. `None` when the event has no such list; the flag says
-/// whether the list was empty.
-fn background_subagents(payload: &Value) -> Option<(Vec<Listed>, bool)> {
+/// The list in the event that ends a turn. `None` when the event has no such list.
+fn background_subagents(payload: &Value) -> Option<Vec<Listed>> {
     let list = payload.get("background_tasks")?.as_array()?;
     let get = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let running = list
@@ -476,7 +475,7 @@ fn background_subagents(payload: &Value) -> Option<(Vec<Listed>, bool)> {
         .filter(|t| matches!(get(t, "type").as_str(), "subagent" | "teammate") && get(t, "status") == "running" && !get(t, "id").is_empty())
         .map(|t| Listed { id: get(t, "id"), kind: get(t, "agent_type"), task: get(t, "description"), teammate: get(t, "type") == "teammate" })
         .collect();
-    Some((running, list.is_empty()))
+    Some(running)
 }
 
 /// Claude Code hands a session the reports of its subagents, and messages from other sessions, as prompts.
@@ -835,14 +834,13 @@ impl Session {
         }
     }
 
-    /// Takes over the agent's own list of subagents that go on after its turn. Returns whether any do.
-    fn sync_background(&mut self, payload: &Value, now: Instant) -> bool {
-        let Some((running, nothing_left)) = background_subagents(payload) else { return false };
-        if nothing_left {
-            while !self.subagents.is_empty() {
-                self.finish_subagent(0, now);
-            }
-        }
+    /// The session's turn has ended: settles which of its subagents go on. Returns whether any do.
+    fn subagents_after_turn(&mut self, payload: &Value, now: Instant) -> bool {
+        // An agent that gives no list says nothing either way: those still running are taken to go on.
+        let Some(running) = background_subagents(payload) else {
+            self.subagents.iter_mut().for_each(|a| a.background = true);
+            return !self.subagents.is_empty();
+        };
         let mut named: Vec<String> = running.iter().map(|l| l.id.clone()).collect();
         for l in &running {
             // A teammate listed under an id none of ours has is taken to be the oldest running
@@ -858,7 +856,25 @@ impl Session {
             a.background = true;
             a.updated = now;
         }
-        !running.is_empty()
+        // The agent's list is the whole of it: one it does not name has stopped, heard or not.
+        while let Some(pos) = self.subagents.iter().position(|a| !named.contains(&a.id)) {
+            self.finish_subagent(pos, now);
+        }
+        !self.subagents.is_empty()
+    }
+
+    /// Word from a subagent at work. When the session's own turn is over, the session waits for it,
+    /// and what the subagent asks outlives the session's turns.
+    fn heard_at_work(&mut self, id: &str, now: Instant) {
+        if self.phase == Phase::Done {
+            self.turn_over = true;
+            self.set_phase(Phase::Subagents, now);
+        }
+        if self.turn_over {
+            if let Some(a) = self.subagents.iter_mut().find(|a| a.id == id) {
+                a.background = true;
+            }
+        }
     }
 
     /// Finds the subagent an event came from, adding it when this is the first we hear of it.
@@ -1166,7 +1182,7 @@ impl Store {
         }
 
         let task_report = n.kind == Kind::Prompt && n.prompt.as_deref().map(is_task_report).unwrap_or(false);
-        let goes_on = n.kind == Kind::Done && s.sync_background(&env.payload, now);
+        let goes_on = n.kind == Kind::Done && s.subagents_after_turn(&env.payload, now);
 
         // A later event from whoever asked means the request was settled elsewhere. Events from the
         // session's other subagents say nothing about it, so the card stays.
@@ -1249,6 +1265,7 @@ impl Store {
                 a.detail = detail;
                 a.updated = now;
                 s.unread = false;
+                s.heard_at_work(&id, now);
                 // Heard of for the first time through its subagent: the session is clearly at work.
                 if s.phase == Phase::Ready {
                     s.set_phase(Phase::Thinking, now);
@@ -1277,6 +1294,10 @@ impl Store {
             Kind::Permission => {
                 let tool = n.tool.clone().unwrap_or_else(|| "action".into());
                 let (verb, detail) = tool_summary(&tool, &n.tool_input);
+                if let Some(id) = n.agent_id.clone() {
+                    s.subagent_mut(&id, n.agent_type.as_deref(), None, now).updated = now;
+                    s.heard_at_work(&id, now);
+                }
                 // Without a waiting bridge, or when approvals are left to the agent, the panel can only point at it.
                 let watch_only = !env.wait || settings.native_approvals;
                 if watch_only {
@@ -1410,6 +1431,7 @@ impl Store {
                 });
                 let a = s.subagent_mut(&id, n.agent_type.as_deref(), n.agent_task.as_deref(), now);
                 a.updated = now;
+                s.heard_at_work(&id, now);
                 if !s.phase.needs_person() && !s.phase.working() {
                     s.set_phase(Phase::Thinking, now);
                 }
@@ -2604,6 +2626,68 @@ mod tests {
         let shell = json!([{"id":"sh1","type":"shell","status":"running","command":"tail -f log"}]);
         st.apply(&env("claude", "Stop", json!({"session_id":"s","background_tasks":shell}), false), 0, &s, now);
         assert_eq!(st.sessions[0].phase, Phase::Done);
+    }
+
+    #[test]
+    fn a_session_with_a_subagent_at_work_is_never_finished() {
+        let s = Settings::default();
+        let now = Instant::now();
+        let ev = |event: &str, payload: Value| env("claude", event, payload, false);
+        let finished = |st: &mut Store| {
+            st.apply(&ev("UserPromptSubmit", json!({"session_id":"s","prompt":"go"})), 0, &s, now);
+            let fx = st.apply(&ev("Stop", json!({"session_id":"s","background_tasks":[]})), 0, &s, now);
+            assert!(fx.contains(&Effect::Sound("finished")));
+            assert_eq!(st.sessions[0].phase, Phase::Done);
+        };
+
+        // A subagent that starts after the turn ended: the session waits for it, then is finished
+        // again, without a second sound.
+        let mut st = Store::default();
+        finished(&mut st);
+        let fx = st.apply(&ev("SubagentStart", json!({"session_id":"s","agent_id":"a","agent_type":"Explore"})), 0, &s, now);
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(st.sessions[0].status_text(), "Waiting for 1 subagent");
+        let fx = st.apply(&ev("SubagentStop", json!({"session_id":"s","agent_id":"a"})), 0, &s, now);
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(st.sessions[0].phase, Phase::Done);
+
+        // The same when the first word of it is a tool it starts. A tool end alone wakes nothing.
+        let mut st = Store::default();
+        finished(&mut st);
+        st.apply(&ev("PostToolUse", json!({"session_id":"s","agent_id":"late","tool_name":"Read"})), 0, &s, now);
+        assert_eq!(st.sessions[0].phase, Phase::Done);
+        st.apply(&ev("PreToolUse", json!({"session_id":"s","agent_id":"b","tool_name":"Read","tool_input":{"file_path":"a.rs"}})), 0, &s, now);
+        assert_eq!(st.sessions[0].status_text(), "Waiting for 2 subagents");
+
+        // What such a subagent asks stays on the card through the person's next prompt, and the
+        // session goes back to waiting for it once that is answered elsewhere.
+        let mut st = Store::default();
+        finished(&mut st);
+        let ask = json!({"session_id":"s","agent_id":"c","tool_name":"Bash","tool_input":{"command":"ls"}});
+        st.apply(&env("claude", "PermissionRequest", ask, true), 1, &s, now);
+        assert_eq!(st.sessions[0].phase, Phase::NeedsApproval);
+        let fx = st.apply(&ev("UserPromptSubmit", json!({"session_id":"s","prompt":"and this"})), 0, &s, now);
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Reply(..))), "{fx:?}");
+        st.apply(&ev("Stop", json!({"session_id":"s","background_tasks":[{"id":"c","type":"subagent","status":"running"}]})), 0, &s, now);
+        st.apply(&ev("PostToolUse", json!({"session_id":"s","agent_id":"c","tool_name":"Bash"})), 0, &s, now);
+        assert_eq!(st.sessions[0].status_text(), "Waiting for 1 subagent");
+
+        // An agent that lists nothing when its turn ends: a subagent still running is waited for.
+        let mut st = Store::default();
+        st.apply(&env("codex", "SubagentStart", json!({"session_id":"s"}), false), 0, &s, now);
+        let fx = st.apply(&env("codex", "Stop", json!({"session_id":"s"}), false), 0, &s, now);
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(st.sessions[0].status_text(), "Waiting for 1 subagent");
+        st.apply(&env("codex", "SubagentStop", json!({"session_id":"s"}), false), 0, &s, now);
+        assert_eq!(st.sessions[0].phase, Phase::Done);
+
+        // A list that does not name a running subagent says it has stopped, whatever else is on it.
+        let mut st = Store::default();
+        st.apply(&ev("SubagentStart", json!({"session_id":"s","agent_id":"gone"})), 0, &s, now);
+        let shell = json!([{"id":"sh1","type":"shell","status":"running","command":"npm run dev"}]);
+        st.apply(&ev("Stop", json!({"session_id":"s","background_tasks":shell})), 0, &s, now);
+        assert_eq!(st.sessions[0].phase, Phase::Done);
+        assert!(st.sessions[0].subagents.is_empty() && st.sessions[0].finished.len() == 1);
     }
 
     #[test]
