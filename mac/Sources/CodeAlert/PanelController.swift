@@ -29,6 +29,7 @@ final class PanelController: NSObject {
     private let panel: IslandPanel
     private let hotkeys = Hotkeys()
     private var host: NSView?
+    private let holder = SoundDropView(frame: .zero)
     private var statusItem: NSStatusItem?
     private var soundsItem: NSMenuItem?
     private var settingsWindow: NSWindow?
@@ -67,7 +68,8 @@ final class PanelController: NSObject {
         // The drawing keeps one size and hangs from the top centre of the window, which only ever
         // uncovers more or less of it. Resizing the window then never moves what is drawn.
         host.frame = NSRect(x: -CANVAS / 2, y: -CANVAS, width: CANVAS, height: CANVAS)
-        let holder = NSView(frame: .zero)
+        holder.model = model
+        holder.host = host
         holder.autoresizesSubviews = true
         holder.addSubview(host)
         panel.contentView = holder
@@ -143,7 +145,7 @@ final class PanelController: NSObject {
             return NSMouseInRect(mouse, panel.frame.insetBy(dx: -10, dy: -10), false)
         }
         let screen = model.screen.frame
-        let w = CGFloat(model.snap.pill_w) + 8, h = CGFloat(model.snap.pill_h) + 2
+        let w = model.closedSize.width + 8, h = model.closedSize.height + 2
         return NSMouseInRect(mouse, NSRect(x: screen.midX - w / 2, y: screen.maxY - h, width: w, height: h), false)
     }
 
@@ -179,6 +181,7 @@ final class PanelController: NSObject {
             return
         }
         hotkeys.claim(base: new.hotkeys_base, answer: new.hotkeys_answer)
+        holder.takes = new.takes_sounds
         soundsItem?.state = new.settings.sounds_on ? .on : .off
         if new.show_settings {
             showSettings()
@@ -230,7 +233,7 @@ final class PanelController: NSObject {
         if s.open {
             return (CGSize(width: model.openWidth + 2 * EAR, height: model.openHeight), true)
         }
-        return (CGSize(width: CGFloat(s.pill_w) + 2 * EAR, height: CGFloat(s.pill_h)), !s.hidden && s.pill_w > 0.5)
+        return (CGSize(width: model.closedSize.width + 2 * EAR, height: model.closedSize.height), !s.hidden && s.pill_w > 0.5)
     }
 
     /// Sizes the window to what is drawn in it. It grows at once, so there is room for the panel to

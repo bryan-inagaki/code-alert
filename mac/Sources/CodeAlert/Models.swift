@@ -240,6 +240,40 @@ struct AgentsView: Codable, Equatable {
     var sound_moments: [[String]]
     var own_sounds: [String]
     var system_sounds: [String]
+    /// The sounds the person added: the name to choose each by, and the one to show.
+    var custom_sounds: [[String]]
+    /// What came of adding or removing one, for a few seconds.
+    var sound_note: SoundNote?
+}
+
+struct SoundNote: Codable, Equatable {
+    var text: String
+    var bad: Bool
+    /// The moment the sound was given to; empty for none.
+    var moment: String
+}
+
+struct MomentChoice: Codable, Equatable {
+    var key: String
+    var name: String
+    /// The sound it plays now.
+    var now: String
+    var hot: Bool
+    var on: Bool
+}
+
+/// A sound being added on the pill or the panel (Panel PN15).
+struct NewSoundInfo: Codable, Equatable {
+    /// "over" and "refused" are one line; "aim", "choose" and "set" show the moments.
+    var state: String
+    var text: String
+    var bad: Bool
+    var foot: String
+    var back: String
+    var sound: String
+    var moments: [MomentChoice]
+
+    var choosing: Bool { !moments.isEmpty }
 }
 
 struct PlaySound: Codable, Equatable {
@@ -308,6 +342,9 @@ struct Snapshot: Codable, Equatable {
     var setup: SetupInfo?
     var sessions: [Card]
     var flash: ReqId?
+    /// Sound files can be dropped on the pill and the panel.
+    var takes_sounds: Bool
+    var new_sound: NewSoundInfo?
     var hotkeys_base: Bool
     var hotkeys_answer: Bool
     var sounds: [PlaySound]

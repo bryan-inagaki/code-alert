@@ -17,7 +17,7 @@ use crate::present::{self, agent_name, gather_answers, gets_full_card, plain_rep
 use crate::respond::Decision;
 use crate::server::{Incoming, Server};
 use crate::settings::{Settings, OWN_SOUNDS, SOUND_MOMENTS, SYSTEM_SOUNDS};
-use crate::sound::{sound_file, Sounds};
+use crate::sound::{self, Sounds};
 use crate::wave;
 use crate::{jump, paths, update};
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod new_sound;
+pub use new_sound::{MomentChoice, NewSoundView, SoundFile, SoundNote};
+use new_sound::NewSound;
 
 /// Seconds with no agent working before "hide when idle" hides the pill.
 const IDLE_HIDE: Duration = Duration::from_secs(30);
@@ -263,6 +267,36 @@ pub enum Act {
     ConnectAll,
     RemoveEverything,
     TestSound { name: String },
+    /// A file is dragged over the panel (PN15): `place` is a moment, "pill" for anywhere else on it,
+    /// or empty once it has left. `count` files are held; `name` is the first one's.
+    DragSound {
+        #[serde(default)]
+        place: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default)]
+        count: usize,
+    },
+    /// Files were let go there. `seconds` is how long the player says the first plays, 0 when it cannot.
+    DropSound {
+        #[serde(default)]
+        place: String,
+        path: String,
+        count: usize,
+        seconds: f32,
+    },
+    /// The moment picked for the sound that was let go; "keep" to keep it for later.
+    GiveSound { moment: String },
+    /// "Cancel" or "Undo" under the moments.
+    SoundBack,
+    /// Sounds added in the Settings window, for a moment or (empty) for later (Settings ST3.9).
+    AddSounds {
+        files: Vec<SoundFile>,
+        #[serde(default)]
+        moment: String,
+    },
+    /// One of the person's sounds removed there.
+    RemoveSound { name: String },
     ShowSamples,
     ClearSamples,
     /// What GitHub named as the latest release, or nothing when it could not be asked.
@@ -613,6 +647,10 @@ pub struct AgentsView {
     pub sound_moments: Vec<(String, String, String)>,
     pub own_sounds: Vec<String>,
     pub system_sounds: Vec<String>,
+    /// The sounds the person added: the name to choose each by, and the one to show.
+    pub custom_sounds: Vec<(String, String)>,
+    /// What came of adding or removing one, for a few seconds.
+    pub sound_note: Option<SoundNote>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -646,6 +684,10 @@ pub struct Snapshot {
     pub sessions: Vec<Card>,
     /// A card whose answer did not take effect, to flash briefly.
     pub flash: Option<ReqId>,
+    /// Sound files can be dropped on the pill and the panel (PN15).
+    pub takes_sounds: bool,
+    /// A sound being added there.
+    pub new_sound: Option<NewSoundView>,
     /// Claim the open/close and jump shortcuts.
     pub hotkeys_base: bool,
     /// Claim the allow and deny shortcuts.
@@ -685,6 +727,8 @@ enum Opened {
     Manual,
     Attention,
     Done,
+    /// For a sound dragged onto the pill (PN15).
+    Sound,
 }
 
 /// How the engine was started.
@@ -737,6 +781,12 @@ pub struct Engine {
     last_sweep: Instant,
 
     play: Vec<PlaySound>,
+    /// A sound being added on the pill or the panel.
+    new_sound: Option<NewSound>,
+    /// What the Settings window says of the last sound added or removed, and until when.
+    sound_note: Option<(SoundNote, Instant)>,
+    /// The sounds a picture shows as the person's own.
+    made_up_sounds: Vec<String>,
     quit: bool,
     show_settings: bool,
     /// A person started this copy, so it may look for a newer version. Recordings and pictures do not.
@@ -816,6 +866,9 @@ impl Engine {
                 "empty" => Store::default(),
                 // The sessions of "calm", with a made-up newer version known (Settings ST8.8).
                 "update" | "update-installing" | "update-failed" => demo_store_calm(now),
+                // A sound being added, over the same sessions or over the requests of "asks".
+                "sound-asks" => demo_store_asks(now),
+                d if d.starts_with("sound-") => demo_store_calm(now),
                 _ => demo_store(now),
             };
             // A demo reads and writes nothing, so any folder will do for its home.
@@ -838,6 +891,9 @@ impl Engine {
             }
             if let Some(step) = config.demo.strip_prefix("setup-").and_then(|n| SETUP_STEPS.iter().position(|s| *s == n)) {
                 engine.show_setup_picture(step, now);
+            }
+            if let Some(stage) = config.demo.strip_prefix("sound-") {
+                engine.show_sound_picture(stage, now);
             }
             return Ok(engine);
         }
@@ -904,6 +960,9 @@ impl Engine {
             repairs: BTreeMap::new(),
             last_sweep: now,
             play: vec![],
+            new_sound: None,
+            sound_note: None,
+            made_up_sounds: vec![],
             quit: false,
             show_settings: false,
             looks_for_updates: false,
@@ -1362,7 +1421,9 @@ impl Engine {
     }
 
     fn toggle(&mut self, now: Instant) {
-        if self.open {
+        let open = self.open;
+        self.dismiss_new_sound(now);
+        if open {
             self.close();
         } else {
             // Opened by hand while setup runs: on purpose for it (PN14.11).
@@ -1380,7 +1441,7 @@ impl Engine {
     }
 
     fn sound(&mut self, moment: &str) {
-        if let Some((file, volume)) = self.sounds.pick(moment, &self.settings) {
+        if let Some((file, volume)) = self.sounds.pick(moment, &self.settings, &paths::sounds_dir(&self.home)) {
             self.play.push(PlaySound { path: file.display().to_string(), volume });
         }
     }
@@ -1421,6 +1482,15 @@ impl Engine {
     /// Carries out an answer from a click or a shortcut; the store applies every guard.
     /// Applies a press, and says whether it took effect.
     fn press(&mut self, press: Press, now: Instant) -> bool {
+        // While a moment is picked, a request that arrives takes the place the moments were drawn
+        // in: for a second no click on it counts, since it may be one meant for a moment (PN15.12).
+        if let (true, Press::Click(target, _)) = (self.choosing_moment(), &press) {
+            let new = |p: &Pending| p.conn == target.conn && now.saturating_duration_since(p.since) < STEADY;
+            if self.store.find(&target.session).and_then(|s| s.pending.as_ref()).is_some_and(new) {
+                self.flash = Some((target.clone(), now));
+                return false;
+            }
+        }
         match self.store.press(&self.watch, press, self.open, now) {
             Outcome::Send(conn, reply) => {
                 self.send(conn, &reply);
@@ -1455,7 +1525,7 @@ impl Engine {
         (!s.sample).then(|| s.ctx.clone())
     }
 
-    fn jump(&mut self, ses: &SesId) {
+    fn jump(&mut self, ses: &SesId, now: Instant) {
         if let Some(ctx) = self.seen_and_place(ses) {
             if self.live {
                 jump::jump(&ctx);
@@ -1464,6 +1534,7 @@ impl Engine {
         // Going to the tour's own session leaves the panel open (PN14.11, JP3.3).
         let to_tour = self.tour.is_some() && ses.to_ref() == Self::tour_ref();
         if !to_tour {
+            self.dismiss_new_sound(now);
             self.close();
         }
     }
@@ -1492,7 +1563,7 @@ impl Engine {
                 if self.press(Press::Click(req.to_ref(), Decision::PassThrough), now) {
                     // The tour takes in the answer first, so that going there marks its finish seen.
                     self.tick_tour(now);
-                    self.jump(&SesId { key: req.key, sample: req.sample });
+                    self.jump(&SesId { key: req.key, sample: req.sample }, now);
                 }
             }
             Act::Answer { req, picked, typed } => {
@@ -1506,7 +1577,7 @@ impl Engine {
                     self.press(Press::Click(req.to_ref(), Decision::Answer(answers)), now);
                 }
             }
-            Act::Jump { ses } => self.jump(&ses),
+            Act::Jump { ses } => self.jump(&ses, now),
             Act::MarkRead { ses } => {
                 if let Some(s) = self.store.find_mut(&ses.to_ref()) {
                     s.unread = false;
@@ -1547,7 +1618,7 @@ impl Engine {
                 }
                 "jump" => {
                     if let Some(ses) = self.store.headline().map(SesId::of) {
-                        self.jump(&ses);
+                        self.jump(&ses, now);
                     }
                 }
                 _ => {}
@@ -1592,10 +1663,14 @@ impl Engine {
                 self.refresh_statuses(now);
             }
             Act::TestSound { name } => {
-                if let Some(file) = sound_file(&name) {
-                    self.play.push(PlaySound { path: file.display().to_string(), volume: self.settings.volume.clamp(0.0, 1.0) });
-                }
+                self.try_sound(&name);
             }
+            Act::DragSound { place, name, count } => self.drag_sound(&place, &name, count, now),
+            Act::DropSound { place, path, count, seconds } => self.drop_sound(&place, &path, count, seconds, now),
+            Act::GiveSound { moment } => self.give_sound(&moment, now),
+            Act::SoundBack => self.take_sound_back(now),
+            Act::AddSounds { files, moment } => self.add_sounds(&files, &moment, now),
+            Act::RemoveSound { name } => self.remove_sound(&name, now),
             Act::ShowSamples => {
                 self.store.show_samples(demo_store(now));
                 // Not one of the ways of opening on purpose for setup (PN14.11).
@@ -1800,7 +1875,7 @@ impl Engine {
 
     fn hidden(&self, now: Instant) -> bool {
         // Setup is the one thing a new person has to find, so it is not hidden.
-        self.settings.hide_when_idle && !self.open && !self.setup_running() && self.quiet_since.map(|t| now.saturating_duration_since(t) >= IDLE_HIDE).unwrap_or(false)
+        self.settings.hide_when_idle && !self.open && self.new_sound.is_none() && !self.setup_running() && self.quiet_since.map(|t| now.saturating_duration_since(t) >= IDLE_HIDE).unwrap_or(false)
     }
 
     /// The agents found on this Mac that have none of Code Alert's hooks.
@@ -1825,7 +1900,7 @@ impl Engine {
         self.kept = self.setup_running();
         self.pin_until = Some(now + GREET);
         self.left_since = None;
-        if let Some((file, volume)) = self.sounds.pick("app_start", &self.settings) {
+        if let Some((file, volume)) = self.sounds.pick("app_start", &self.settings, &paths::sounds_dir(&self.home)) {
             self.play.push(PlaySound { path: file.display().to_string(), volume });
         }
     }
@@ -1884,6 +1959,7 @@ impl Engine {
         // While a version is being installed the notice stays, whatever the switch and "Later" say (ST8.14).
         let card = (self.installing() || (self.settings.check_for_updates && update::past(&version, &self.settings.update_skipped)))
             && !self.setup_running()
+            && self.new_sound.is_none()
             && !self.store.sessions.iter().any(|s| s.pending.is_some());
         let part = match self.install {
             Install::Downloading { part, .. } => part,
@@ -1922,6 +1998,12 @@ impl Engine {
 
     /// Opens on hover and closes when the pointer has left, as the preferences say.
     fn follow_pointer(&mut self, pointer_in: bool, typing: bool, now: Instant) {
+        // A sound being added decides for itself when the panel opens and closes (PN15).
+        if self.new_sound.is_some() {
+            self.hover_since = None;
+            self.left_since = None;
+            return;
+        }
         if !self.open {
             // With nothing running there is still the panel to see: that the app is there, and its settings.
             if pointer_in && !self.hidden(now) && self.settings.expand_on_hover {
@@ -1956,8 +2038,8 @@ impl Engine {
                 _ if kept && !self.aside() => false,
                 Opened::Attention => !waiting || self.attention_dismissed,
                 // Kept and aside, not opened for attention: it counts as opened by hand.
-                Opened::Done if !kept => true,
-                Opened::Done | Opened::Hover | Opened::Manual => self.settings.collapse_on_leave,
+                Opened::Done | Opened::Sound if !kept => true,
+                Opened::Done | Opened::Sound | Opened::Hover | Opened::Manual => self.settings.collapse_on_leave,
             };
         if close {
             self.open = false;
@@ -1974,6 +2056,7 @@ impl Engine {
         self.front_app = input.front_app;
         self.still = input.still;
         let was_open = self.open;
+        let had_sound = self.new_sound.is_some();
         self.pump(now);
         self.watch_calm(now);
         self.watch_aside(now);
@@ -1986,14 +2069,21 @@ impl Engine {
             // An answer that ends aside guards the actions after it in the same call too.
             self.watch_aside(now);
         }
+        self.tick_new_sound(now);
         self.housekeeping(now);
         self.watch_aside(now);
-        self.follow_pointer(input.pointer_in, input.typing, now);
+        // The pointer is still where the panel was when a sound is done with: that is no hover.
+        if self.open || !had_sound || self.new_sound.is_some() {
+            self.follow_pointer(input.pointer_in, input.typing, now);
+        }
         // An answer moves the tour on at once, and whether its time counts from here may have changed.
         self.tick_tour(now);
         // A panel the person opened, or put the pointer in, has been looked at. One that opened by
         // itself and closed again has not: nobody may have been there.
-        if self.open && (input.pointer_in || matches!(self.opened, Opened::Hover | Opened::Manual)) {
+        if self.choosing_moment() {
+            // The moments took the place of what has finished, so nothing listed before counts either.
+            self.looked = false;
+        } else if self.open && (input.pointer_in || matches!(self.opened, Opened::Hover | Opened::Manual)) {
             self.looked = true;
         }
         if !self.open {
@@ -2047,6 +2137,9 @@ impl Engine {
         }
         if let Some(LookState::Checking(since)) = self.update_check {
             at(remaining(since + LOOK_WAIT, now));
+        }
+        if let Some(t) = self.new_sound_wake() {
+            at(remaining(t, now));
         }
         if let Some(t) = self.install_wake() {
             at(remaining(t, now));
@@ -2458,6 +2551,12 @@ impl Engine {
             sound_moments: SOUND_MOMENTS.iter().map(|(k, n, h)| (k.to_string(), n.to_string(), h.to_string())).collect(),
             own_sounds: OWN_SOUNDS.iter().map(|(n, ..)| n.to_string()).collect(),
             system_sounds: SYSTEM_SOUNDS.iter().map(|s| s.to_string()).collect(),
+            // A picture or demo reads no files, and this folder is the person's own.
+            custom_sounds: if self.live { sound::custom_sounds(&paths::sounds_dir(home)) } else { self.made_up_sounds.clone() }
+                .into_iter()
+                .map(|id| (id.clone(), sound::label(&id)))
+                .collect(),
+            sound_note: self.sound_note.as_ref().map(|(note, _)| note.clone()),
         }
     }
 
@@ -2487,9 +2586,13 @@ impl Engine {
             format!("{} session{}", store.sessions.len(), if store.sessions.len() == 1 { "" } else { "s" })
         };
         // Setup takes the place of the empty panel, and nothing offers to connect outside it.
-        let empty = (store.sessions.is_empty() && !self.setup_running()).then(|| Empty { connect: false, found: self.unconnected() });
+        let choosing = self.choosing_moment();
+        let empty = (store.sessions.is_empty() && !self.setup_running() && !choosing).then(|| Empty { connect: false, found: self.unconnected() });
         let setup = self.setup_view();
-        let sessions = store.ordered().into_iter().enumerate().map(|(place, i)| self.card_of(&store.sessions[i], place == 0, now)).collect();
+        // While a moment is picked for a sound, only what waits for the person is listed above the
+        // moments. Requests come first anyway, so none of them moves (PN15.6).
+        let listed = store.ordered().into_iter().filter(|&i| !choosing || store.sessions[i].pending.is_some());
+        let sessions = listed.enumerate().map(|(place, i)| self.card_of(&store.sessions[i], place == 0, now)).collect();
         let approval_waiting = store.sessions.iter().any(|s| s.pending.as_ref().map(|p| p.ask != Ask::Question).unwrap_or(false));
         Snapshot {
             live: self.live,
@@ -2508,6 +2611,8 @@ impl Engine {
             setup,
             sessions,
             flash: self.flash.as_ref().map(|(r, _)| ReqId::of(r)),
+            takes_sounds: self.takes_sounds(),
+            new_sound: self.new_sound_view(),
             hotkeys_base: self.live && self.settings.shortcuts_on,
             // Allow / deny are only claimed while a request is waiting, so they stay free for other apps the rest of the time.
             hotkeys_answer: self.live && self.settings.shortcuts_on && approval_waiting,
@@ -2738,7 +2843,7 @@ mod tests {
         assert!(!e.snapshot(now).open);
     }
 
-    fn approval(store: &mut Store, session: &str, conn: u64, command: &str, now: Instant) {
+    pub(super) fn approval(store: &mut Store, session: &str, conn: u64, command: &str, now: Instant) {
         let payload = json!({"session_id": session, "tool_name": "Bash", "tool_input": {"command": command}});
         let env = Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx: Default::default(), wait: true };
         store.apply(&env, conn, &Settings::default(), now);
@@ -3727,7 +3832,7 @@ mod setup_tests {
 
     /// How many of `sounds` are the one set for `moment`.
     fn heard(e: &Engine, sounds: &[PlaySound], moment: &str) -> usize {
-        let file = sound_file(&e.settings.sounds[moment]).unwrap().display().to_string();
+        let file = sound::sound_file(&e.settings.sounds[moment], &paths::sounds_dir(&e.home)).unwrap().display().to_string();
         sounds.iter().filter(|s| s.path == file).count()
     }
 

@@ -12,14 +12,26 @@ struct IslandRoot: View {
 
     var body: some View {
         let s = model.snap
-        let width = s.open ? model.openWidth : CGFloat(s.pill_w)
-        let height = s.open ? model.openHeight : CGFloat(s.pill_h)
-        let radius: CGFloat = s.open ? 24 : 11
+        let width = s.open ? model.openWidth : model.closedSize.width
+        let height = s.open ? model.openHeight : model.closedSize.height
+        let tray = s.open ? nil : s.new_sound
+        let radius: CGFloat = s.open ? 24 : tray != nil ? 20 : 11
         ZStack(alignment: .top) {
             if s.open || (!s.hidden && s.pill_w > 0.5) {
                 IslandShape(radius: radius)
                     .fill(Ink.ink)
                     .frame(width: width + 2 * EAR, height: height)
+            }
+            if let tray {
+                SoundTray(sound: tray, still: s.still)
+                    .frame(width: width)
+                    .background(alignment: .bottom) {
+                        UnevenRoundedRectangle(bottomLeadingRadius: radius, bottomTrailingRadius: radius)
+                            .strokeBorder((tray.bad ? Ink.coral : Ink.mint).opacity(0.55), lineWidth: 2)
+                            .frame(width: width, height: height)
+                    }
+                    .padding(.top, CGFloat(s.pill_h))
+                    .transition(.opacity)
             }
             if !s.hidden {
                 PillView(model: model)
@@ -43,6 +55,8 @@ struct IslandRoot: View {
         .animation(openAnimation(still: s.still), value: s.open)
         .animation(openAnimation(still: s.still), value: model.openHeight)
         .animation(openAnimation(still: s.still), value: s.pill_w)
+        .animation(openAnimation(still: s.still), value: model.closedSize)
+        .coordinateSpace(.named(CANVAS_SPACE))
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
     }
@@ -196,6 +210,16 @@ struct OpenPanel: View {
             .padding(.horizontal, 10)
             .padding(.top, 2)
             .padding(.bottom, 10)
+            .frame(maxHeight: model.listShown ? .infinity : 0)
+            .clipped()
+            // Under the list, which keeps its own height above it (MA20.3).
+            if let sound = s.new_sound {
+                if sound.choosing {
+                    MomentChooser(model: model, sound: sound)
+                } else {
+                    SoundTray(sound: sound, still: s.still)
+                }
+            }
             if let step {
                 SetupFooter(model: model, setup: step)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0; report(step: true) }
