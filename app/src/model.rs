@@ -457,16 +457,24 @@ impl Subagent {
     }
 }
 
-/// The subagents still running in the background, as Claude Code lists them when a turn ends:
-/// (id, kind, task). `None` when the event has no such list; the flag says whether the list was empty.
-#[allow(clippy::type_complexity)]
-fn background_subagents(payload: &Value) -> Option<(Vec<(String, String, String)>, bool)> {
+/// A subagent still running in the background, as Claude Code lists it when a turn ends.
+struct Listed {
+    id: String,
+    kind: String,
+    task: String,
+    /// One started with a name. Its entry need not carry the id its own events do.
+    teammate: bool,
+}
+
+/// The list in the event that ends a turn. `None` when the event has no such list; the flag says
+/// whether the list was empty.
+fn background_subagents(payload: &Value) -> Option<(Vec<Listed>, bool)> {
     let list = payload.get("background_tasks")?.as_array()?;
     let get = |t: &Value, k: &str| t.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let running = list
         .iter()
-        .filter(|t| get(t, "type") == "subagent" && get(t, "status") == "running" && !get(t, "id").is_empty())
-        .map(|t| (get(t, "id"), get(t, "agent_type"), get(t, "description")))
+        .filter(|t| matches!(get(t, "type").as_str(), "subagent" | "teammate") && get(t, "status") == "running" && !get(t, "id").is_empty())
+        .map(|t| Listed { id: get(t, "id"), kind: get(t, "agent_type"), task: get(t, "description"), teammate: get(t, "type") == "teammate" })
         .collect();
     Some((running, list.is_empty()))
 }
@@ -835,10 +843,17 @@ impl Session {
                 self.finish_subagent(0, now);
             }
         }
-        for (id, kind, task) in &running {
-            let a = self.subagent_mut(id, Some(kind.as_str()), Some(task.as_str()), now);
-            if !task.is_empty() {
-                a.task = task.clone();
+        let mut named: Vec<String> = running.iter().map(|l| l.id.clone()).collect();
+        for l in &running {
+            // A teammate listed under an id none of ours has is taken to be the oldest running
+            // subagent the list has not named, so that it is not shown twice.
+            let known = self.subagents.iter().any(|a| a.id == l.id);
+            let stand_in = || self.subagents.iter().find(|a| !named.contains(&a.id)).map(|a| a.id.clone());
+            let id = if l.teammate && !known { stand_in().unwrap_or_else(|| l.id.clone()) } else { l.id.clone() };
+            named.push(id.clone());
+            let a = self.subagent_mut(&id, Some(l.kind.as_str()).filter(|k| !k.is_empty()), Some(l.task.as_str()), now);
+            if !l.task.is_empty() {
+                a.task = l.task.clone();
             }
             a.background = true;
             a.updated = now;
@@ -2553,6 +2568,42 @@ mod tests {
         assert_eq!(st.sessions[0].phase, Phase::Done);
         assert!(fx.contains(&Effect::Sound("finished")));
         assert!(fx.contains(&Effect::RevealForDone("claude:s".into())));
+    }
+
+    #[test]
+    fn a_turn_that_ends_with_a_named_subagent_running_is_not_finished() {
+        let s = Settings::default();
+        let now = Instant::now();
+        let stop = |id: &str| {
+            let tasks = json!([{"id":id,"type":"teammate","status":"running","description":"Spec review"}, {"id":"sh1","type":"shell","status":"running","command":"tail -f log"}]);
+            env("claude", "Stop", json!({"session_id":"s","last_assistant_message":"Recorded.","background_tasks":tasks}), false)
+        };
+        // Claude Code lists a subagent started with a name as a teammate. Under its own id or
+        // another, it is the one already on the list, and the session waits for it.
+        for listed_as in ["a", "specreview@team"] {
+            let mut st = Store::default();
+            st.apply(&env("claude", "UserPromptSubmit", json!({"session_id":"s","prompt":"yes to all"}), false), 0, &s, now);
+            st.apply(&env("claude", "SubagentStart", json!({"session_id":"s","agent_id":"a","agent_type":"specreview"}), false), 0, &s, now);
+            let fx = st.apply(&stop(listed_as), 0, &s, now);
+            assert!(fx.is_empty(), "{fx:?}");
+            assert_eq!(st.sessions[0].status_text(), "Waiting for 1 subagent", "listed as {listed_as}");
+            assert_eq!(st.sessions[0].subagents[0].id, "a");
+            assert_eq!(st.sessions[0].subagents[0].name(), "specreview (Spec review)");
+            st.apply(&env("claude", "SubagentStop", json!({"session_id":"s","agent_id":"a"}), false), 0, &s, now);
+            assert_eq!(st.sessions[0].phase, Phase::Done);
+        }
+
+        // One the app never heard start is added from the list.
+        let mut st = Store::default();
+        st.apply(&stop("t1"), 0, &s, now);
+        assert_eq!(st.sessions[0].status_text(), "Waiting for 1 subagent");
+        assert_eq!(st.sessions[0].subagents[0].name(), "Spec review");
+
+        // A shell in the background alone keeps no session waiting.
+        let mut st = Store::default();
+        let shell = json!([{"id":"sh1","type":"shell","status":"running","command":"tail -f log"}]);
+        st.apply(&env("claude", "Stop", json!({"session_id":"s","background_tasks":shell}), false), 0, &s, now);
+        assert_eq!(st.sessions[0].phase, Phase::Done);
     }
 
     #[test]
