@@ -72,6 +72,15 @@ impl Sounds {
         Self { last: None, live }
     }
 
+    /// Remembers nothing, so a repeating sound can ask again and again.
+    pub fn file(&self, moment: &str, settings: &Settings, dir: &Path) -> Option<(PathBuf, f32)> {
+        if !self.live || !settings.sounds_on || settings.is_quiet(minute_of_day()) {
+            return None;
+        }
+        let file = sound_file(settings.sounds.get(moment)?, dir)?;
+        Some((file, settings.volume.clamp(0.0, 1.0)))
+    }
+
     /// The sound to play for `moment` and how loud, or nothing when sounds are off, it is quiet
     /// hours, or the same moment just played.
     pub fn pick(&mut self, moment: &str, settings: &Settings, dir: &Path) -> Option<(PathBuf, f32)> {
@@ -86,8 +95,7 @@ impl Sounds {
             }
         }
         self.last = Some((moment.to_string(), now));
-        let file = sound_file(settings.sounds.get(moment)?, dir)?;
-        Some((file, settings.volume.clamp(0.0, 1.0)))
+        self.file(moment, settings, dir)
     }
 }
 
