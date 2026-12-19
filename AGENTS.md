@@ -58,6 +58,9 @@ A panel at the top of the screen that shows what your coding agents are doing.
   the version in `app/Cargo.toml` in a pull request that does anything else:
   it is raised once, in its own pull request, when a release is made, and
   `Next release` is renamed to that version then.
+- The steps of a release, in order, are in `docs/releasing.md`. The maintainer
+  makes every release; an agent may prepare one (the version pull request, the
+  drafted notes) but does not publish it.
 - A pull request that must not ship in the next release is opened as a draft,
   and stays one until it may.
 - The maintainer approves every merge. An agent opens the pull request and
