@@ -78,6 +78,9 @@ final class AppModel: ObservableObject {
     private var lastSaid: [String] = []
     /// Where the moments a sound can be dropped on are drawn, on the panel's canvas.
     var momentFrames: [String: CGRect] = [:]
+    /// The new feature whose place the Settings window marks, for a few seconds (Shell MA21.5).
+    @Published private(set) var settingsPlace: String?
+    private var placeTurn = 0
 
     private var queued: [[String: Any]] = []
     private var timer: Timer?
@@ -126,6 +129,15 @@ final class AppModel: ObservableObject {
         return CGSize(width: tray ? max(CGFloat(snap.pill_w) + 24, 400) : CGFloat(snap.pill_w), height: CGFloat(snap.pill_h) + (tray ? TRAY : 0))
     }
     var textSize: CGFloat { CGFloat(snap.settings.text_size) }
+
+    func showPlace(_ place: String?) {
+        placeTurn += 1
+        let turn = placeTurn
+        settingsPlace = place
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            if turn == self?.placeTurn { self?.settingsPlace = nil }
+        }
+    }
 
     // ------------------------------------------------------------------
     // Talking to the core
