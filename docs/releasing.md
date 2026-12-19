@@ -42,18 +42,23 @@ they finish, that answer is no. `--urgent` is only for a fix that cannot wait fo
 ## 5. Build the release
 
 ```sh
-CODE_ALERT_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
-CODE_ALERT_NOTARY_PROFILE=profile-name sh mac/scripts/build.sh
+sh mac/scripts/release-build.sh
 ```
 
-Both values are on the Mac that makes the release, and neither is written in this repo:
+It asks the questions of step 4 again and stops at any no. Pass `--urgent` here too if step 4
+needed it.
 
-- The signing identity is the text in quotes that starts with `Developer ID Application:` in the
-  answer to `security find-identity -v -p codesigning`.
-- The notary profile is the name that was given to `xcrun notarytool store-credentials` when the
-  Apple login was saved in the Keychain. `xcrun notarytool history --keychain-profile NAME` answers
-  with past submissions when the name is right. If it is lost, run `store-credentials` again with a
-  new name.
+The first time on a Mac, make `mac/release.local`, which git ignores, with two lines:
+
+```
+identity=Developer ID Application: NAME (TEAMID)
+profile=profile-name
+```
+
+- `identity` is the text in quotes that starts with `Developer ID Application:` in the answer to
+  `security find-identity -v -p codesigning`.
+- `profile` is the name that was given to `xcrun notarytool store-credentials` when the Apple login
+  was saved in the Keychain. If it is lost, run `store-credentials` again with a new name.
 
 This signs the app, has Apple notarise it, and leaves `mac/dist/Code Alert.app` and
 `mac/dist/Code-Alert-VERSION.zip`.

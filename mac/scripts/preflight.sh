@@ -125,4 +125,4 @@ if [ "$PROBLEMS" -gt 0 ]; then
   echo "Not ready: see each no above."
   exit 1
 fi
-echo "Ready. Next: the release build (build.sh with the signing identity and notary profile), then release.sh."
+echo "Ready. Next: the release build (release-build.sh), then release.sh."

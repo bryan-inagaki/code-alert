@@ -37,6 +37,8 @@ npm-debug.log*
 .temper/
 # temper run checkouts on Claude Code (EnterWorktree)
 .claude/worktrees/
+# The releaser's signing identity and notary profile (mac/scripts/release-build.sh)
+mac/release.local
 # The private half of the update key never goes in the repo (Settings ST8.15); only the public
 # half, mac/scripts/update-key.pub, does.
 *update-key*
