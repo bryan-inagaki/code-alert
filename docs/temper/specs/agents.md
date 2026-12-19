@@ -1,6 +1,6 @@
 # Agents and hooks
 
-**Owns:** which coding agents the app knows, the files it keeps in the home folder, the launcher and the bridge helper that an agent's hooks run, the socket messages between the helper and the app, and how hook entries are added to, checked in and removed from each agent's settings. **Paths:** `app/src/agents.rs`, `app/src/installer.rs`, `app/src/bin/bridge.rs`, `app/src/proto.rs`, `app/src/server.rs`, `app/src/paths.rs`, `app/tests/bridge.rs`
+**Owns:** which coding agents the app knows, the files it keeps in the home folder, the launcher and the bridge helper that an agent's hooks run, the socket messages between the helper and the app, and how hook entries are added to, checked in and removed from each agent's settings. **Paths:** `app/src/agents.rs`, `app/src/installer.rs`, `app/src/bin/bridge.rs`, `app/src/shared_server.rs`, `app/src/proto.rs`, `app/src/server.rs`, `app/src/paths.rs`, `app/tests/bridge.rs`
 
 How a message becomes a session is owned by the Sessions spec. How a held request is answered, and the reply text each agent gets, is owned by the Approvals spec.
 
@@ -77,11 +77,16 @@ How a message becomes a session is owned by the Sessions spec. How a held reques
   - `tty`: the terminal device name of the first of standard error, standard input and standard output that is a terminal, or empty text when none is.
   - `ppid`: the process id of the helper's parent.
   - `env`: the environment variables of AG4.7.
-- **AG4.7 Environment variables.** Only these variables are passed along, each only when set and not empty: `TERM_PROGRAM`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `__CFBundleIdentifier`, `TMUX`, `TMUX_PANE`, `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, `WEZTERM_PANE`, `GHOSTTY_RESOURCES_DIR`, `WARP_IS_LOCAL_SHELL_SESSION`, `VSCODE_INJECTION`, `CURSOR_TRACE_ID`, `ZED_TERM`, `REX_BLOCK`, `REX_SERVER`, `T3CODE_THREAD_ID`, `SSH_CONNECTION`. They say which terminal, editor, pane or thread the agent runs in, so the app can bring the right one forward. No other variable leaves the agent's process.
+- **AG4.7 Environment variables.** Only these variables are passed along, each only when set and not empty: `TERM_PROGRAM`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `__CFBundleIdentifier`, `TMUX`, `TMUX_PANE`, `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, `WEZTERM_PANE`, `GHOSTTY_RESOURCES_DIR`, `WARP_IS_LOCAL_SHELL_SESSION`, `VSCODE_INJECTION`, `CURSOR_TRACE_ID`, `ZED_TERM`, `REX_BLOCK`, `REX_SERVER`, `T3CODE_THREAD_ID`, `SSH_CONNECTION`. They say which terminal, editor, pane or thread the agent runs in, so the app can bring the right one forward. No other variable leaves the agent's process. For a Codex session they can come from the session's window instead (AG4.12).
 - **AG4.8 Waiting.** The helper waits for an answer when the event is `PermissionRequest`, from any source, and when the event is `beforeShellExecution` or `beforeMCPExecution` and the source is `cursor`. For every other event it exits with code 0 as soon as the message is written.
 - **AG4.9 Timeouts.** Writing the message is given 2 seconds. Waiting for an answer has no limit in the helper: the agent's own hook timeout is the limit, and when the agent stops the helper the app sees the connection close (AG5.6).
 - **AG4.10 Printing the answer.** When a reply arrives, its `stdout` text is printed followed by a line break, unless it is empty, and the helper exits with the reply's `exit_code`.
 - **AG4.11 Released when not held.** A waiting helper whose message the app does not turn into a request is answered at once, so the agent is not held until its hook timeout. The Sessions and Approvals specs say when that happens and what is sent.
+- **AG4.12 Codex's shared server.** Codex can run the sessions of all its windows, and their hooks, in one background server. What such a hook finds in its environment says where that server was first started, not where the session is. So for the source `codex`, when one of the bridge's parents, up to six steps up, is a program with the arguments `app-server` and `--listen`, the bridge drops its own `tty` and `env` and reports those of the session's window instead.
+  - A window is a Codex program of the same person that has a terminal device and was not started with a command that shows no window (`app-server`, `exec`, `e`, `exec-server`, `mcp`, `mcp-server`, `remote-control`, `review`).
+  - The session's window is the one started with the session's id among its arguments. Failing that, it is the one whose folder is the session's, leaving out any started with another session's id. When several are in that folder, it is the one that started at most 15 seconds before the session was made, which the session's id tells.
+  - When no window fits, or more than one does, `tty` and `env` are empty. The session then keeps the terminal an earlier event gave it (Sessions SE3.6), or has no tag and no jump.
+  - Of the window's variables only those of AG4.7 are kept. Nothing is read about a program of another person, and nothing is started to find any of this out.
 
 ## AG5. The socket protocol
 

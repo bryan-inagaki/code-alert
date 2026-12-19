@@ -19,6 +19,7 @@ pub mod proto;
 pub mod respond;
 pub mod server;
 pub mod settings;
+pub mod shared_server;
 pub mod sound;
 pub mod update;
 pub mod wave;

@@ -91,6 +91,8 @@ fn run() -> Option<Reply> {
         }
     }
 
+    code_alert::shared_server::correct_context(&source, &mut ctx, &payload);
+
     let wait = wants_reply(&source, &event);
     let envelope = Envelope { v: WIRE_VERSION, source, event, payload, ctx, wait };
 
