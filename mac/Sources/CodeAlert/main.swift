@@ -46,7 +46,7 @@ if arguments.contains("--help") || arguments.contains("-h") {
                                                a sound being added (the first two with --closed)
                      [--closed]                the pill instead of the open panel
           code-alert --settings-shot FILE   save a picture of the settings window, then exit
-                     [--tab agents|panel|sounds|shortcuts|about] [--demo sound-kept]
+                     [--tab agents|panel|sounds|shortcuts|about] [--demo sound-kept|sound-row|sound-tab]
         """)
     exit(0)
 }
@@ -147,7 +147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .panelShot(let file, let closed):
             Shots.panel(to: file, closed: closed)
         case .settingsShot(let file):
-            Shots.settings(to: file, tab: argument("--tab") ?? "agents")
+            Shots.settings(to: file, tab: argument("--tab") ?? "agents", demo: argument("--demo") ?? "")
         }
     }
 

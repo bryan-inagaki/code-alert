@@ -158,7 +158,7 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
   - `empty`: no session;
   - `update`, `update-installing`, `update-failed`: the sessions of `calm`, with a newer version known, on offer, being installed, or failed to install (Settings ST8.8);
   - `setup-welcome`, `setup-connect`, `setup-sounds`, `setup-behaviour`, `setup-tour`: setup at that step (PN14.12);
-  - `sound-over`, `sound-bad`, `sound-choose`, `sound-aim`, `sound-set`: the sessions of `calm` with a sound being added at that stage (PN15), and `sound-asks`: those of `asks` with `choose`; `sound-kept`: two sounds of the person's own, for the Settings window;
+  - `sound-over`, `sound-bad`, `sound-choose`, `sound-aim`, `sound-set`: the sessions of `calm` with a sound being added at that stage (PN15), and `sound-asks`: those of `asks` with `choose`; `sound-kept`: two sounds of the person's own, for the Settings window, in `sound-row` and `sound-tab` with a file held over a moment's row and over the rest of the tab;
   - anything else: the sample sessions of Approvals AP3.
 - **PN13.3 Held open.** For a picture the panel can be set open or closed outright; set open, it is held open for an hour.
 

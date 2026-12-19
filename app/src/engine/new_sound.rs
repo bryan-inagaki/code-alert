@@ -419,7 +419,7 @@ impl Engine {
                 let was = self.settings.sounds.insert("finished".to_string(), id.clone());
                 NewSound::Set { id, new: true, moment: "finished".to_string(), was, until }
             }
-            "kept" => {
+            "kept" | "row" | "tab" => {
                 // The Settings window with sounds of the person's own.
                 self.made_up_sounds = vec!["doorbell.m4a".to_string(), id.clone()];
                 self.settings.sounds.insert("finished".to_string(), id);

@@ -27,11 +27,11 @@ enum Shots {
         show(view, size: size, dark: true, to: file)
     }
 
-    static func settings(to file: String, tab: String) {
+    static func settings(to file: String, tab: String, demo: String) {
         let model = AppModel()
         AppModel.shared = model
         let size = CGSize(width: 760, height: 600)
-        show(SettingsView(model: model, tab: tab).frame(width: size.width, height: size.height), size: size, dark: false, to: file)
+        show(SettingsView(model: model, tab: tab, over: ["sound-row": "finished", "sound-tab": ""][demo]).frame(width: size.width, height: size.height), size: size, dark: false, to: file)
     }
 
     private static func show<V: View>(_ view: V, size: CGSize, dark: Bool, to file: String) {

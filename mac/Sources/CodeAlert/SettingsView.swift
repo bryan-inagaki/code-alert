@@ -5,12 +5,14 @@ import SwiftUI
 struct SettingsView: View {
     @ObservedObject var model: AppModel
     @State var tab = "agents"
+    /// For a picture: the moment a file is held over.
+    var over: String?
 
     var body: some View {
         TabView(selection: $tab) {
             AgentsTab(model: model).tabItem { Label("Agents", systemImage: "person.2") }.tag("agents")
             PanelTab(model: model).tabItem { Label("Panel", systemImage: "rectangle.topthird.inset.filled") }.tag("panel")
-            SoundsTab(model: model).tabItem { Label("Sounds", systemImage: "speaker.wave.2") }.tag("sounds")
+            SoundsTab(model: model, over: over).tabItem { Label("Sounds", systemImage: "speaker.wave.2") }.tag("sounds")
             ShortcutsTab(model: model).tabItem { Label("Shortcuts", systemImage: "keyboard") }.tag("shortcuts")
             AboutTab(model: model).tabItem { Label("About", systemImage: "info.circle") }.tag("about")
         }
@@ -219,12 +221,42 @@ private struct PanelTab: View {
     }
 }
 
+/// Marks the row a dragged sound would land on, so that there is no doubt which one it is: filled and
+/// outlined in the accent colour, with a badge in place of its controls. A row a sound has just
+/// landed on keeps a faint fill while its note shows.
+private struct DropMark: ViewModifier {
+    let held: Bool
+    let landed: Bool
+    let badge: String
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .trailing) {
+                if held {
+                    Label(badge, systemImage: "arrow.down.circle.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 12)
+                        .frame(height: 28)
+                        .background(Capsule().fill(Color.accentColor))
+                }
+            }
+            .background {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color.accentColor.opacity(held ? 0.22 : landed ? 0.12 : 0))
+                    .strokeBorder(Color.accentColor, lineWidth: held ? 2.5 : 0)
+                    .padding(.horizontal, -8)
+                    .padding(.vertical, -8)
+            }
+    }
+}
+
 private struct SoundsTab: View {
     @ObservedObject var model: AppModel
     /// The choice in a moment's list that adds a sound. No sound can have this name.
     private static let add = "/add"
     /// The moment a file is dragged over, "" for anywhere else in the tab, or nothing.
-    @State private var over: String?
+    @State var over: String?
     /// The moment a sound was last added for, so that its row can say why it was not.
     @State private var asked = ""
 
@@ -326,15 +358,17 @@ private struct SoundsTab: View {
                 }
             }
             HStack {
-                if let note = agents.sound_note, note.moment.isEmpty, !note.bad || asked.isEmpty {
+                if over == "" {
+                    Text("Adds it here, for any moment")
+                } else if let note = agents.sound_note, note.moment.isEmpty, !note.bad || asked.isEmpty {
                     Text(note.text).foregroundStyle(note.bad ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
                 } else {
                     Text("Drop a sound here to add it").foregroundStyle(.secondary)
                 }
                 Spacer()
-                Button("Add Sound…") { choose(for: "") }
+                Button("Add Sound…") { choose(for: "") }.opacity(over == "" ? 0 : 1)
             }
-            .listRowBackground(over == "" ? Color.accentColor.opacity(0.15) : nil)
+            .modifier(DropMark(held: over == "", landed: false, badge: "Drop to add"))
         }
     }
 
@@ -353,6 +387,7 @@ private struct SoundsTab: View {
                 model.send(["t": "test_sound", "name": sound])
             })
         let note = agents.sound_note.flatMap { $0.moment == key || ($0.bad && asked == key) ? $0 : nil }
+        let shown = agents.custom_sounds.first { $0[0] == chosen.wrappedValue }?[1] ?? chosen.wrappedValue
         let known = ["Off"] + agents.own_sounds + agents.system_sounds + agents.custom_sounds.map { $0[0] }
         return LabeledContent {
             HStack(spacing: 6) {
@@ -382,22 +417,25 @@ private struct SoundsTab: View {
                 .help("Play it")
                 .accessibilityLabel("Play the sound for \(name)")
             }
+            .opacity(over == key ? 0 : 1)
         } label: {
             Text(name)
             if over == key {
-                Text("Drop to use it here")
+                Text(chosen.wrappedValue == "Off" ? "Silent until now" : "Replaces \(shown)")
             } else if let note {
                 Text(note.text).foregroundStyle(note.bad ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
             } else {
                 Text(help)
             }
         }
+        .modifier(DropMark(held: over == key, landed: note?.moment == key, badge: "Drop to use here"))
+        // While a file is over one moment, the others step back.
+        .opacity(over.map { $0.isEmpty || $0 == key } ?? true ? 1 : 0.4)
         // The whole row takes the drop, with the room above and below what is in it.
         .padding(.vertical, 10)
         .contentShape(Rectangle())
         .dropDestination(for: URL.self) { files, _ in take(files, for: key) } isTargeted: { over = $0 ? key : over == key ? nil : over }
         .padding(.vertical, -10)
-        .listRowBackground(over == key || note?.moment == key ? Color.accentColor.opacity(over == key ? 0.25 : 0.12) : nil)
     }
 
     /// A time of day kept as minutes after midnight.
