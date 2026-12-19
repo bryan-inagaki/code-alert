@@ -17,9 +17,10 @@ on:
 permissions:
   contents: read
 
-# A newer push to the same branch stops the run for the older one.
+# On a pull request, a newer push stops the run for the older one. On main every commit keeps its
+# own run, so each merge has its own answer even when several land one after another.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: true
 
 jobs:
