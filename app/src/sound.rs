@@ -171,7 +171,8 @@ impl Sounds {
         Self { last: None, live }
     }
 
-    fn silent(&self, settings: &Settings) -> bool {
+    /// Nothing is played now, whatever is chosen.
+    pub fn silent(&self, settings: &Settings) -> bool {
         !self.live || !settings.sounds_on || settings.is_quiet(minute_of_day())
     }
 

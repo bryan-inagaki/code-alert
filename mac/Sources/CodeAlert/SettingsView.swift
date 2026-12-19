@@ -391,6 +391,13 @@ private struct SoundsTab: View {
         let known = ["Off"] + agents.own_sounds + agents.system_sounds + agents.custom_sounds.map { $0[0] }
         return LabeledContent {
             HStack(spacing: 6) {
+                if key == "working" {
+                    Toggle("Loop", isOn: model.binding(\.working_loop))
+                        .toggleStyle(.checkbox)
+                        .disabled(chosen.wrappedValue == "Off")
+                        .help("Play it again and again until every agent is done")
+                        .padding(.trailing, 6)
+                }
                 Picker(name, selection: chosen) {
                     Text("Add Sound…").tag(SoundsTab.add)
                     Divider()

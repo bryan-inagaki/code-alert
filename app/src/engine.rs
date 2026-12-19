@@ -27,8 +27,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod new_sound;
+mod working_sound;
 pub use new_sound::{MomentChoice, NewSoundView, SoundFile, SoundNote};
 use new_sound::NewSound;
+use working_sound::AtWork;
 
 /// Seconds with no agent working before "hide when idle" hides the pill.
 const IDLE_HIDE: Duration = Duration::from_secs(30);
@@ -694,6 +696,9 @@ pub struct Snapshot {
     pub hotkeys_answer: bool,
     /// Sounds to play now.
     pub sounds: Vec<PlaySound>,
+    /// The sound to repeat for as long as it is here, each time to its end (Settings ST4.7).
+    #[serde(rename = "loop")]
+    pub loop_sound: Option<PlaySound>,
     /// Call `update` again after this many milliseconds at the latest.
     pub next_wake_ms: Option<u64>,
     pub quit: bool,
@@ -781,6 +786,8 @@ pub struct Engine {
     last_sweep: Instant,
 
     play: Vec<PlaySound>,
+    /// For the sound of agents at work.
+    at_work: AtWork,
     /// A sound being added on the pill or the panel.
     new_sound: Option<NewSound>,
     /// What the Settings window says of the last sound added or removed, and until when.
@@ -960,6 +967,7 @@ impl Engine {
             repairs: BTreeMap::new(),
             last_sweep: now,
             play: vec![],
+            at_work: AtWork::default(),
             new_sound: None,
             sound_note: None,
             made_up_sounds: vec![],
@@ -2138,6 +2146,10 @@ impl Engine {
         if let Some(LookState::Checking(since)) = self.update_check {
             at(remaining(since + LOOK_WAIT, now));
         }
+        if self.at_work.looping() {
+            // Quiet hours and a stall end a loop with no word from any agent.
+            at(Duration::from_secs(30));
+        }
         if let Some(t) = self.new_sound_wake() {
             at(remaining(t, now));
         }
@@ -2561,6 +2573,7 @@ impl Engine {
     }
 
     fn snapshot(&mut self, now: Instant) -> Snapshot {
+        let loop_sound = self.working_sound(now);
         self.assign_tints();
         self.watch_calm(now);
         self.tick_install(now);
@@ -2617,6 +2630,7 @@ impl Engine {
             // Allow / deny are only claimed while a request is waiting, so they stay free for other apps the rest of the time.
             hotkeys_answer: self.live && self.settings.shortcuts_on && approval_waiting,
             sounds: std::mem::take(&mut self.play),
+            loop_sound,
             next_wake_ms: self.next_wake(now).map(|d| d.as_millis() as u64),
             quit: self.quit,
             show_settings: std::mem::take(&mut self.show_settings),

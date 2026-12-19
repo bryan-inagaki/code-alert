@@ -50,6 +50,7 @@
 | `sounds_on` | `true` | on, off | Sounds on. When off, no moment plays a sound. |
 | `volume` | `0.6` | 0 to 1, in steps of 0.05 | How loud every sound is played. A value outside 0 to 1 is brought to the nearer end. |
 | `sounds` | see ST3.2 | one sound name, or `Off`, per moment | The sound for each moment. |
+| `working_loop` | `false` | on, off | The `working` sound repeats while an agent is at work (ST4.7). |
 | `sound_set` | `3` | set by the app | See ST1.7. |
 | `quiet_hours` | `false` | on, off | No sounds during the quiet hours. |
 | `quiet_from` | `1320` (22:00) | a time of day, as minutes after midnight | Start of the quiet hours. Offered only while `quiet_hours` is on. |
@@ -66,7 +67,7 @@
 
 ## ST3. Sounds and moments
 
-- **ST3.1 Moments.** A moment is a kind of event a sound can be chosen for. There are nine. What makes each one happen in a session belongs to "Sessions".
+- **ST3.1 Moments.** A moment is a kind of event a sound can be chosen for. There are ten. What makes each one happen in a session belongs to "Sessions", save for `working` (ST4.7).
 
 | Moment | Shown as | When | Default sound |
 |---|---|---|---|
@@ -79,6 +80,7 @@
 | `compacting` | Memory full | The agent is compacting its context by itself | `Wave` |
 | `reminder` | Reminder | Something has been waiting for the person a while (ST5) | `Knock knock` |
 | `app_start` | App start | Code Alert was started by a person (Panel PN3.12) | `Hello` |
+| `working` | Working | An agent starts working (ST4.7) | `Off` |
 
 - **ST3.2 The app's own sounds.** Six sounds are part of the program: `Done` (`done.wav`), `Big finish` (`big-finish.wav`), `Knock knock` (`knock-knock.wav`), `Alarm chord` (`alarm-chord.wav`), `Wave` (`wave.wav`) and `Hello` (`hello.wav`). Before one is played it is written to the folder `code-alert-sounds` in the person's temporary folder, unless the same bytes are already there.
 - **ST3.3 The Mac's sounds.** Fourteen of macOS's alert sounds are offered: `Basso`, `Blow`, `Bottle`, `Frog`, `Funk`, `Glass`, `Hero`, `Morse`, `Ping`, `Pop`, `Purr`, `Sosumi`, `Submarine`, `Tink`. Such a name is played from `/System/Library/Sounds/NAME.aiff`.
@@ -110,6 +112,11 @@
 - **ST4.4 How it is played.** The engine picks the file and the volume and hands both to the front end with its next snapshot. The front end plays the file through macOS's sound player at that volume. Each sound is handed over once, and one sound does not wait for or stop another.
 - **ST4.5 Trying a sound.** The play button beside a moment in the Settings window plays that moment's chosen sound at the current volume. Choosing a different sound for a moment plays the new one the same way. Both play even when `sounds_on` is off or it is the quiet hours. `Off` plays nothing.
 - **ST4.6 Switching sounds off quickly.** The speaker button in the open panel and the "Sounds" entry in the menu bar item's menu each flip `sounds_on` and save.
+- **ST4.7 Agents at work.** Samples never count here.
+  - With `working_loop` off, the `working` sound is asked for once each time an agent starts working: its session comes to a working phase from any other, save that going on after it waited for the person is the same turn and not a start.
+  - With `working_loop` on, the snapshot carries the sound as `loop` for as long as at least one session is in a working phase and not stalled, and nothing in ST4.1 holds it back. A session that waits for the person is not at work; another that works keeps the loop going. The front end repeats the sound from the snapshot that first has it.
+  - A sound that has begun always plays to its end, the last pass of a loop included. Nothing cuts it short: not the work ending, not sounds being switched off, not another sound being chosen, which begins after it. When `loop` comes back before the last pass is over, that pass runs on into the next. Only quitting the app ends it.
+  - When the sound is chosen while an agent is at work and `working_loop` is on, the loop that begins is what lets it be heard; it is not also tried (ST4.5).
 
 ## ST5. Reminders
 
@@ -141,7 +148,7 @@
 - **ST7.2 At once.** Every change takes effect and is saved at once (ST1.4, ST1.5). There is no Save or Cancel.
 - **ST7.3 Agents tab.** Lists the supported agents found on this Mac with their connection status, and offers Connect, Disconnect, Repair or Try Again for each, "Connect All", and "Remove Everything Code Alert Added…", which asks first. Holds the `auto_repair`, `native_approvals` and `cursor_answers` switches. See "Agents and hooks". This is the tab the window opens on.
 - **ST7.4 Panel tab.** Holds `max_width`, `max_height`, `text_size`; `expand_on_hover`, `hover_delay`, `collapse_on_leave`, `expand_for_attention`, `expand_when_done`, `done_dwell`, `smart_suppression`, `hide_when_idle`; `click_to_jump`, `title_project`, `model_tag`, `show_subagents`, `idle_cleanup_minutes`; `notch_width_adjust` and `notch_height_adjust`.
-- **ST7.5 Sounds tab.** Holds `sounds_on` and `volume`; `Your sounds`, each with a play button and a button that removes it (ST3.11), a place to drop one and `Add Sound…` (ST3.9); one row per moment with a list to choose from (`Add Sound…`, the person's own sounds, `Off`, the app's own sounds, the Mac's sounds) and a play button (ST4.5), where a chosen sound that is gone is listed with ` (missing)`; `quiet_hours` with `quiet_from` and `quiet_until`; and `reminder_minutes`, `long_task_minutes` and `stall_minutes`.
+- **ST7.5 Sounds tab.** Holds `sounds_on` and `volume`; `Your sounds`, each with a play button and a button that removes it (ST3.11), a place to drop one and `Add Sound…` (ST3.9); one row per moment with a list to choose from (`Add Sound…`, the person's own sounds, `Off`, the app's own sounds, the Mac's sounds) and a play button (ST4.5), with a `Loop` checkbox before the list on the `Working` row, greyed while its sound is `Off`, and where a chosen sound that is gone is listed with ` (missing)`; `quiet_hours` with `quiet_from` and `quiet_until`; and `reminder_minutes`, `long_task_minutes` and `stall_minutes`.
 - **ST7.6 Shortcuts tab.** Holds the `shortcuts_on` switch and lists the four shortcuts of ST6.1. The keys cannot be changed.
 - **ST7.7 About tab.** Offers "Show Setup Again", which sends `setup_again` (Panel PN14.9). Shows the version; when a newer one is known (ST8.4), a line naming it with a button: `Install` where this copy can install it itself (ST8.9), which sends `update_install`, and otherwise one that opens its page; while an install is under way the line shows its state in place of the button (ST8.12); the `check_for_updates` switch; a `Check Now` button with the state of the latest look (ST8.7); and where the app keeps its files, and offers "Show Sample Sessions" and "Clear Them" (see "Approvals") and "Quit Code Alert".
 

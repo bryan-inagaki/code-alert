@@ -312,6 +312,7 @@ struct Settings: Codable, Equatable {
     var sounds_on: Bool
     var volume: Double
     var sounds: [String: String]
+    var working_loop: Bool
     var sound_set: Int
     var quiet_hours: Bool
     var quiet_from: Int
@@ -348,6 +349,8 @@ struct Snapshot: Codable, Equatable {
     var hotkeys_base: Bool
     var hotkeys_answer: Bool
     var sounds: [PlaySound]
+    /// The sound to repeat for as long as it is here, each time to its end.
+    var loop: PlaySound?
     var next_wake_ms: UInt64?
     var quit: Bool
     var show_settings: Bool
