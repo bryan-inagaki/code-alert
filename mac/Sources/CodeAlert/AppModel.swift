@@ -83,6 +83,7 @@ final class AppModel: ObservableObject {
     private var timer: Timer?
     private var scheduled = false
     private var playing: [NSSound] = []
+    private let looper = Looper()
     /// The updater, in a live copy a person started and in no other (Shell MA19.1).
     var updater: Updater?
 
@@ -96,6 +97,7 @@ final class AppModel: ObservableObject {
         for sound in first.sounds {
             play(sound)
         }
+        looper.follow(first.loop)
         if let address = first.check_update {
             askForLatestRelease(address)
         }
@@ -189,6 +191,7 @@ final class AppModel: ObservableObject {
         for sound in new.sounds {
             play(sound)
         }
+        looper.follow(new.loop)
         if let address = new.check_update {
             askForLatestRelease(address)
         }

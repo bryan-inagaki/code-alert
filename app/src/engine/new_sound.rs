@@ -349,10 +349,16 @@ impl Engine {
             return;
         }
         let first = Settings::default().sounds;
-        let mut used = false;
+        let (mut used, mut back) = (false, "");
         for (moment, name) in self.settings.sounds.iter_mut().filter(|(_, name)| *name == id) {
             *name = first.get(moment).cloned().unwrap_or_else(|| "Off".to_string());
             used = true;
+            // Some moments came with no sound.
+            if name != "Off" {
+                back = " The original sound is back.";
+            } else if back.is_empty() {
+                back = " That moment is off again.";
+            }
         }
         if used {
             self.save_settings();
@@ -360,7 +366,6 @@ impl Engine {
         if matches!(&self.new_sound, Some(NewSound::Choose { id: shown, .. } | NewSound::Set { id: shown, .. }) if shown == id) {
             self.end_new_sound(now);
         }
-        let back = if used { " The original sound is back." } else { "" };
         let text = format!("“{}” removed.{back}", sound::label(id));
         self.sound_note = Some((SoundNote { text, bad: false, moment: String::new() }, now + NOTE));
     }
@@ -642,6 +647,10 @@ mod tests {
         assert_eq!(s.agents.sound_note.unwrap().text, "“Marimba” removed. The original sound is back.");
         assert_eq!((e.settings.sounds["error"].as_str(), kept(&e).len()), ("Alarm chord", 0));
         assert!(e.update(Input::default(), t + NOTE).agents.sound_note.is_none());
+        let path = e.home.join("Downloads/marimba.wav").display().to_string();
+        act(&mut e, add(&path, "working"), t);
+        let s = act(&mut e, Act::RemoveSound { name: "marimba.wav".into() }, t);
+        assert_eq!(s.agents.sound_note.unwrap().text, "“Marimba” removed. That moment is off again.");
         // Only a sound in the folder can be removed.
         std::fs::write(e.home.join("keep.wav"), b"x").unwrap();
         act(&mut e, Act::RemoveSound { name: "../../keep.wav".into() }, t);
