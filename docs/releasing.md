@@ -18,6 +18,10 @@ Look at what merged since the last release: the milestone `Next release`, or
 On GitHub, rename the milestone `Next release` to `VERSION`. Make a new milestone `Next release`
 and move anything still open into it, so the `VERSION` milestone has nothing open.
 
+Write the notes now, from what is in the milestone, and agree them before building: what is new,
+what is fixed, in plain words, for the people who use the app. Keep them in
+`mac/dist/release-notes-VERSION.md`, which git ignores.
+
 ## 3. Raise the version, in its own pull request
 
 Change `version` in `app/Cargo.toml`, then run `cd app && cargo build` so `app/Cargo.lock` follows
@@ -42,6 +46,15 @@ CODE_ALERT_SIGN_IDENTITY="Developer ID Application: NAME (TEAMID)" \
 CODE_ALERT_NOTARY_PROFILE=profile-name sh mac/scripts/build.sh
 ```
 
+Both values are on the Mac that makes the release, and neither is written in this repo:
+
+- The signing identity is the text in quotes that starts with `Developer ID Application:` in the
+  answer to `security find-identity -v -p codesigning`.
+- The notary profile is the name that was given to `xcrun notarytool store-credentials` when the
+  Apple login was saved in the Keychain. `xcrun notarytool history --keychain-profile NAME` answers
+  with past submissions when the name is right. If it is lost, run `store-credentials` again with a
+  new name.
+
 This signs the app, has Apple notarise it, and leaves `mac/dist/Code Alert.app` and
 `mac/dist/Code-Alert-VERSION.zip`.
 
@@ -60,17 +73,18 @@ sh mac/scripts/release.sh
 It checks the zip against the app, signs it with the update key from the login Keychain, and
 writes `mac/dist/appcast.xml`. It uploads nothing.
 
-## 8. Draft the release, edit the notes, publish
+## 8. Draft the release, publish
 
 ```sh
-gh release create vVERSION --draft --target main --generate-notes \
-  --title "Code Alert VERSION" \
+gh release create vVERSION --draft --target "$(git rev-parse HEAD)" \
+  --title "Code Alert VERSION" --notes-file mac/dist/release-notes-VERSION.md \
   "mac/dist/Code-Alert-VERSION.zip" mac/dist/appcast.xml
 ```
 
-Check first that `gh` is signed in to the account that owns this repository. The draft's notes are
-sorted by label (`.github/release.yml`); rewrite them for the people who use the app: what is new,
-what is fixed, in plain words. Then publish the draft. Publishing makes the tag `vVERSION`.
+Run it in the checkout the build was made from, with nothing pulled or switched since: `--target`
+names that commit, so the tag lands on what was built even if something has merged to `main` in the
+meantime. Check first that `gh` is signed in to the account that owns this repository. Read the
+draft once on GitHub, then publish it. Publishing makes the tag `vVERSION`.
 
 Both files must be attached before publishing: copies of the app look for `appcast.xml` on the
 latest release, and a release without it cannot be installed from the panel.
