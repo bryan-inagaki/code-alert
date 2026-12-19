@@ -25,7 +25,7 @@ A panel at the top of the screen that shows what your coding agents are doing.
 - Rust tests: `cd app && cargo test`. The bridge tests open a socket, which a
   sandboxed shell refuses.
 - Pictures without touching the desktop or real files:
-  `mac/.build/release/code-alert --screenshot FILE [--demo asks|cut|calm|busy|solo|empty] [--closed]`
+  `mac/.build/release/code-alert --screenshot FILE [--demo asks|cut|calm|busy|solo|empty|sound-choose] [--closed]`
   and `--settings-shot FILE [--tab agents|panel|sounds|shortcuts|about]`.
 - A recording of the real panel, for the README's film (test builds only):
   `sh docs/video/record/run.sh`, then `sh docs/video/record/encode.sh`. It runs

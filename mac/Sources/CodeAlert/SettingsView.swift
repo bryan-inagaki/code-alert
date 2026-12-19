@@ -221,6 +221,12 @@ private struct PanelTab: View {
 
 private struct SoundsTab: View {
     @ObservedObject var model: AppModel
+    /// The choice in a moment's list that adds a sound. No sound can have this name.
+    private static let add = "/add"
+    /// The moment a file is dragged over, "" for anywhere else in the tab, or nothing.
+    @State private var over: String?
+    /// The moment a sound was last added for, so that its row can say why it was not.
+    @State private var asked = ""
 
     var body: some View {
         let s = model.snap.settings
@@ -230,6 +236,7 @@ private struct SoundsTab: View {
                 Switch(label: "Play sounds", value: model.binding(\.sounds_on))
                 SliderRow(label: "Volume", value: model.binding(\.volume), range: 0...1, step: 0.05, digits: 2)
             }
+            yourSounds(agents)
             Section("When") {
                 ForEach(agents.sound_moments, id: \.self) { moment in
                     if moment.count == 3 {
@@ -267,21 +274,98 @@ private struct SoundsTab: View {
             }
         }
         .formStyle(.grouped)
+        // Anywhere but on a moment, a sound is only added.
+        .dropDestination(for: URL.self) { files, _ in take(files, for: "") } isTargeted: { over = $0 ? "" : over == "" ? nil : over }
+    }
+
+    /// Hands each file to the engine, which decides whether it is taken (Settings ST3.9).
+    private func take(_ files: [URL], for moment: String) -> Bool {
+        let files = files.filter(\.isFileURL)
+        asked = moment
+        model.send(["t": "add_sounds", "files": files.map { ["path": $0.path, "seconds": SoundFile.seconds($0.path)] }, "moment": moment])
+        return !files.isEmpty
+    }
+
+    private func choose(for moment: String) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = SoundFile.types
+        panel.allowsMultipleSelection = moment.isEmpty
+        panel.prompt = "Add"
+        panel.message = "Choose a sound" + (model.snap.agents.sound_moments.first { $0.first == moment }.map { " for “\($0[1])”" } ?? " to add")
+        let done: (NSApplication.ModalResponse) -> Void = { answer in
+            if answer == .OK { _ = take(panel.urls, for: moment) }
+        }
+        if let window = NSApp.keyWindow {
+            panel.beginSheetModal(for: window, completionHandler: done)
+        } else {
+            panel.begin(completionHandler: done)
+        }
+    }
+
+    /// The person's own sounds, with a way to add and to remove one (Settings ST7.5).
+    private func yourSounds(_ agents: AgentsView) -> some View {
+        Section("Your sounds") {
+            if !agents.custom_sounds.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 8, alignment: .leading)], alignment: .leading, spacing: 8) {
+                    ForEach(agents.custom_sounds, id: \.self) { sound in
+                        HStack(spacing: 4) {
+                            Button { model.send(["t": "test_sound", "name": sound[0]]) } label: { Image(systemName: "play.fill") }
+                                .accessibilityLabel("Play \(sound[1])")
+                                .help("Play it")
+                            Text(sound[1]).lineLimit(1)
+                            Spacer(minLength: 0)
+                            Button { model.send(["t": "remove_sound", "name": sound[0]]) } label: { Image(systemName: "xmark").font(.caption) }
+                                .accessibilityLabel("Remove \(sound[1])")
+                                .help("Remove it. A moment that plays it gets its original sound back.")
+                        }
+                        .buttonStyle(.borderless)
+                        .padding(.horizontal, 8)
+                        .frame(height: 30)
+                        .background(RoundedRectangle(cornerRadius: 7).fill(.quaternary))
+                    }
+                }
+            }
+            HStack {
+                if let note = agents.sound_note, note.moment.isEmpty, !note.bad || asked.isEmpty {
+                    Text(note.text).foregroundStyle(note.bad ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+                } else {
+                    Text("Drop a sound here to add it").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Add Sound…") { choose(for: "") }
+            }
+            .listRowBackground(over == "" ? Color.accentColor.opacity(0.15) : nil)
+        }
     }
 
     private func soundRow(key: String, name: String, help: String, agents: AgentsView) -> some View {
         let chosen = Binding<String>(
             get: { model.snap.settings.sounds[key] ?? "Off" },
             set: { sound in
+                if sound == SoundsTab.add {
+                    choose(for: key)
+                    return
+                }
                 var s = model.snap.settings
                 s.sounds[key] = sound
                 model.setSettings(s)
                 // Hear what was picked.
                 model.send(["t": "test_sound", "name": sound])
             })
+        let note = agents.sound_note.flatMap { $0.moment == key || ($0.bad && asked == key) ? $0 : nil }
+        let known = ["Off"] + agents.own_sounds + agents.system_sounds + agents.custom_sounds.map { $0[0] }
         return LabeledContent {
             HStack(spacing: 6) {
                 Picker(name, selection: chosen) {
+                    Text("Add Sound…").tag(SoundsTab.add)
+                    Divider()
+                    if !agents.custom_sounds.isEmpty {
+                        ForEach(agents.custom_sounds, id: \.self) { Text($0[1]).tag($0[0]) }
+                        Divider()
+                    }
+                    if !known.contains(chosen.wrappedValue) {
+                        Text("\(chosen.wrappedValue) (missing)").tag(chosen.wrappedValue)
+                    }
                     Text("Off").tag("Off")
                     Divider()
                     ForEach(agents.own_sounds, id: \.self) { Text($0).tag($0) }
@@ -300,8 +384,20 @@ private struct SoundsTab: View {
             }
         } label: {
             Text(name)
-            Text(help)
+            if over == key {
+                Text("Drop to use it here")
+            } else if let note {
+                Text(note.text).foregroundStyle(note.bad ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
+            } else {
+                Text(help)
+            }
         }
+        // The whole row takes the drop, with the room above and below what is in it.
+        .padding(.vertical, 10)
+        .contentShape(Rectangle())
+        .dropDestination(for: URL.self) { files, _ in take(files, for: key) } isTargeted: { over = $0 ? key : over == key ? nil : over }
+        .padding(.vertical, -10)
+        .listRowBackground(over == key || note?.moment == key ? Color.accentColor.opacity(over == key ? 0.25 : 0.12) : nil)
     }
 
     /// A time of day kept as minutes after midnight.

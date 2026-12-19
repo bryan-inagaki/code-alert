@@ -42,9 +42,11 @@ if arguments.contains("--help") || arguments.contains("-h") {
                                                which sample sessions
                      [--demo setup-welcome|setup-connect|setup-sounds|setup-behaviour|setup-tour]
                                                a step of setup
+                     [--demo sound-over|sound-bad|sound-choose|sound-aim|sound-set|sound-asks]
+                                               a sound being added (the first two with --closed)
                      [--closed]                the pill instead of the open panel
           code-alert --settings-shot FILE   save a picture of the settings window, then exit
-                     [--tab agents|panel|sounds|shortcuts|about]
+                     [--tab agents|panel|sounds|shortcuts|about] [--demo sound-kept]
         """)
     exit(0)
 }

@@ -76,6 +76,8 @@ final class AppModel: ObservableObject {
     private var cardReadable: [ReqId: Bool] = [:]
     private var forms: [ReqId: FormState] = [:]
     private var lastSaid: [String] = []
+    /// Where the moments a sound can be dropped on are drawn, on the panel's canvas.
+    var momentFrames: [String: CGRect] = [:]
 
     private var queued: [[String: Any]] = []
     private var timer: Timer?
@@ -106,7 +108,20 @@ final class AppModel: ObservableObject {
     var headerHeight: CGFloat { max(CGFloat(snap.pill_h), 30) }
     var openWidth: CGFloat { max(CGFloat(snap.settings.max_width), CGFloat(snap.pill_w) + 60) }
     var openHeight: CGFloat {
-        min(headerHeight + contentHeight + 12, max(CGFloat(snap.settings.max_height), headerHeight + 80))
+        let list = min(headerHeight + contentHeight + 12, max(CGFloat(snap.settings.max_height), headerHeight + 80))
+        // What is said of a new sound comes on top of the list's own height, so that no card moves
+        // or leaves the list for it (Shell MA20.3).
+        return min((listShown ? list : headerHeight) + soundHeight, screen.frame.height - 40)
+    }
+    /// Choosing a moment with nothing waiting leaves no list to show.
+    var listShown: Bool { !(snap.new_sound?.choosing == true && snap.sessions.isEmpty) }
+    /// Room for the line about a dragged file, or for the moments.
+    var soundHeight: CGFloat { snap.new_sound.map { $0.choosing ? MomentChooser.height($0) : TRAY } ?? 0 }
+    /// The closed pill, which opens a little for the line about a dragged file.
+    var closedSize: CGSize {
+        let tray = snap.new_sound != nil && !snap.open
+        // With nothing running the pill is too short for a sentence.
+        return CGSize(width: tray ? max(CGFloat(snap.pill_w) + 24, 400) : CGFloat(snap.pill_w), height: CGFloat(snap.pill_h) + (tray ? TRAY : 0))
     }
     var textSize: CGFloat { CGFloat(snap.settings.text_size) }
 
