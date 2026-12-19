@@ -1380,7 +1380,7 @@ impl Engine {
     }
 
     fn sound(&mut self, moment: &str) {
-        if let Some((file, volume)) = self.sounds.pick(moment, &self.settings) {
+        if let Some((file, volume)) = self.sounds.pick(moment, &self.settings, &paths::sounds_dir(&self.home)) {
             self.play.push(PlaySound { path: file.display().to_string(), volume });
         }
     }
@@ -1592,7 +1592,7 @@ impl Engine {
                 self.refresh_statuses(now);
             }
             Act::TestSound { name } => {
-                if let Some(file) = sound_file(&name) {
+                if let Some(file) = sound_file(&name, &paths::sounds_dir(&self.home)) {
                     self.play.push(PlaySound { path: file.display().to_string(), volume: self.settings.volume.clamp(0.0, 1.0) });
                 }
             }
@@ -1825,7 +1825,7 @@ impl Engine {
         self.kept = self.setup_running();
         self.pin_until = Some(now + GREET);
         self.left_since = None;
-        if let Some((file, volume)) = self.sounds.pick("app_start", &self.settings) {
+        if let Some((file, volume)) = self.sounds.pick("app_start", &self.settings, &paths::sounds_dir(&self.home)) {
             self.play.push(PlaySound { path: file.display().to_string(), volume });
         }
     }
@@ -3727,7 +3727,7 @@ mod setup_tests {
 
     /// How many of `sounds` are the one set for `moment`.
     fn heard(e: &Engine, sounds: &[PlaySound], moment: &str) -> usize {
-        let file = sound_file(&e.settings.sounds[moment]).unwrap().display().to_string();
+        let file = sound_file(&e.settings.sounds[moment], &paths::sounds_dir(&e.home)).unwrap().display().to_string();
         sounds.iter().filter(|s| s.path == file).count()
     }
 
