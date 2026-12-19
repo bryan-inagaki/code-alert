@@ -15,7 +15,7 @@ pub fn host_name(ctx: &BridgeContext) -> String {
     if in_t3_code(ctx) {
         return "T3 Code".into();
     }
-    if !env("REX_BLOCK").is_empty() {
+    if in_rex(ctx) {
         return "Rex".into();
     }
     let by_bundle = match env("__CFBundleIdentifier") {
@@ -49,6 +49,13 @@ pub fn host_name(ctx: &BridgeContext) -> String {
         "" => String::new(),
         other => other.trim_end_matches(".app").to_string(),
     }
+}
+
+/// Whether the session runs in a Rex pane. Rex marks its panes with `TERM_PROGRAM`, and newer ones
+/// with the pane's id too.
+fn in_rex(ctx: &BridgeContext) -> bool {
+    let env = |k: &str| ctx.env.get(k).map(String::as_str).unwrap_or("");
+    !env("REX_BLOCK").is_empty() || env("TERM_PROGRAM") == "rex"
 }
 
 /// T3 Code's own name for itself on this Mac.
@@ -104,6 +111,11 @@ fn bundle_id(ctx: &BridgeContext) -> Option<String> {
         // The beta and the dev build have names of their own that start the same way.
         let own = ctx.env.get("__CFBundleIdentifier").filter(|b| b.starts_with(T3_CODE) && is_bundle_id(b));
         return Some(own.cloned().unwrap_or_else(|| T3_CODE.to_string()));
+    }
+    // A Rex server started from a terminal hands that terminal's bundle id on to every pane. The
+    // pane's own mark says the window is Rex's.
+    if ctx.env.get("TERM_PROGRAM").map(String::as_str) == Some("rex") {
+        return Some("com.superlogical.rex".to_string());
     }
     if let Some(b) = ctx.env.get("__CFBundleIdentifier") {
         if is_bundle_id(b) {
@@ -374,6 +386,22 @@ mod tests {
     fn rex_is_brought_forward_after_its_pane() {
         let c = ctx(&[("REX_BLOCK", "block:01a2"), ("TERM_PROGRAM", "rex")], "");
         assert_eq!(plan(&c).last().unwrap(), &("open".to_string(), vec!["-b".to_string(), "com.superlogical.rex".to_string()]));
+    }
+
+    #[test]
+    fn a_rex_pane_is_rex_even_when_its_server_was_started_from_another_terminal() {
+        let open_rex = ("open".to_string(), vec!["-b".to_string(), "com.superlogical.rex".to_string()]);
+        // The server was started in Ghostty, so every pane carries Ghostty's bundle id.
+        let c = ctx(&[("REX_BLOCK", "block:01a2"), ("TERM_PROGRAM", "rex"), ("__CFBundleIdentifier", "com.mitchellh.ghostty")], "");
+        assert_eq!(host_name(&c), "Rex");
+        assert_eq!(plan(&c), vec![("rex".to_string(), vec!["focus".to_string(), "block:01a2".to_string()]), open_rex.clone()]);
+        // A pane that reports no id is still Rex's; only its window can be brought forward.
+        let c = ctx(&[("TERM_PROGRAM", "rex"), ("__CFBundleIdentifier", "com.mitchellh.ghostty")], "");
+        assert_eq!(host_name(&c), "Rex");
+        assert_eq!(plan(&c), vec![open_rex]);
+        // An editor started from a Rex pane keeps the pane's id but says who it is.
+        let c = ctx(&[("REX_BLOCK", "block:01a2"), ("TERM_PROGRAM", "vscode"), ("__CFBundleIdentifier", "com.microsoft.VSCode")], "");
+        assert_eq!(plan(&c).last().unwrap().1[1], "com.microsoft.VSCode");
     }
 
     #[test]

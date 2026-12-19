@@ -6,9 +6,10 @@
 
 - **JP1.1 What is known.** The place a session runs is worked out from what its bridge reported with the session's events: the folder the hook was started in, the terminal device (for example `/dev/ttys004`), and a fixed set of environment variables. Which variables are passed along belongs to "Agents and hooks". A variable that is missing counts as empty.
 - **JP1.2 T3 Code.** A session runs in T3 Code when `T3CODE_THREAD_ID` is not empty or `__CFBundleIdentifier` starts with `com.t3tools.t3code`. This is decided first, before anything else in this spec, so a T3 Code that was itself started from a terminal or a Rex pane still counts as T3 Code.
-- **JP1.3 Rex pane.** Otherwise, a session runs in a Rex pane when `REX_BLOCK` is not empty. Rex calls a pane a block.
+- **JP1.3 Rex pane.** Otherwise, a session runs in a Rex pane when `REX_BLOCK` is not empty or `TERM_PROGRAM` is `rex`. Rex calls a pane a block, and sets `TERM_PROGRAM` to `rex` in each one.
 - **JP1.4 Bundle id.** The bundle id is the name macOS knows an app by. A session's bundle id is the first of these that applies:
   - In T3 Code: `__CFBundleIdentifier` when it starts with `com.t3tools.t3code` and holds only ASCII letters, digits, `.` and `-`; otherwise `com.t3tools.t3code`.
+  - `com.superlogical.rex`, when `TERM_PROGRAM` is `rex`. A Rex server started from a terminal hands that terminal's `__CFBundleIdentifier` on to every pane, so it does not say whose window the pane is in.
   - `__CFBundleIdentifier`, when not empty.
   - By `TERM_PROGRAM`: `rex` is `com.superlogical.rex`, `Apple_Terminal` is `com.apple.Terminal`, `iTerm.app` is `com.googlecode.iterm2`, `ghostty` is `com.mitchellh.ghostty`, `WarpTerminal` is `dev.warp.Warp-Stable`, `vscode` is `com.microsoft.VSCode`, `WezTerm` is `com.github.wez.wezterm`, `kitty` is `net.kovidgoyal.kitty`, `zed` is `dev.zed.Zed`.
   - Otherwise the session has no bundle id.
@@ -57,7 +58,7 @@ A session not in T3 Code gets every step below that applies, in this order.
 - **JP5.2 Focus the pane.** `rex focus BLOCK` makes the pane the focused one in its tab.
 - **JP5.3 Find its session and tab.** `rex block inspect BLOCK --json` is read for `session_id` and `block.window_id`. Rex calls a tab a window. Both must pass the check of JP7.2, as a `session` id and a `window` id. When the command fails, its output is not JSON, or either id is missing or fails the check, JP5.4 is skipped.
 - **JP5.4 Ask each Rex app on this Mac.** `rex client ls --json` lists what is connected to the Rex server. For every entry of `clients` whose `info.kind` is `app`, whose `info.platform` is `macos`, whose `principal.transport` is `unix` and whose `client_id` passes the check of JP7.2 as a `client` id, this runs: `rex -C CLIENT do session.select session_id=SESSION window_id=WINDOW`. Other entries, such as the command line tool or an app on another device, are not asked.
-- **JP5.5 Then bring Rex forward.** The Rex steps run one after another, each waiting for the one before, away from the panel's own work. When they have ended the remaining steps of JP4 run, ending with `open -b` (`com.superlogical.rex` when the pane reported `TERM_PROGRAM` as `rex` and no other bundle id).
+- **JP5.5 Then bring Rex forward.** The Rex steps run one after another, each waiting for the one before, away from the panel's own work. When they have ended the remaining steps of JP4 run, ending with `open -b` (`com.superlogical.rex` when the pane reported `TERM_PROGRAM` as `rex`, by JP1.4).
 
 ## JP6. T3 Code
 
