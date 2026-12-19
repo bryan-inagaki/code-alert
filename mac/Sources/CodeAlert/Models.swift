@@ -215,6 +215,14 @@ struct SetupInfo: Codable, Equatable {
     var caption: String?
 }
 
+/// A page about a new feature (engine `NewsView`; Panel PN16).
+struct NewsPage: Codable, Equatable {
+    var feature: String
+    /// Its number, from 1, and how many there are.
+    var number: Int
+    var count: Int
+}
+
 struct AgentRow: Codable, Equatable, Identifiable {
     var id: String
     var name: String
@@ -244,6 +252,8 @@ struct AgentsView: Codable, Equatable {
     var custom_sounds: [[String]]
     /// What came of adding or removing one, for a few seconds.
     var sound_note: SoundNote?
+    /// The features "What's new" in the About tab shows again.
+    var whats_new: [String]
 }
 
 struct SoundNote: Codable, Equatable {
@@ -286,6 +296,8 @@ struct Settings: Codable, Equatable {
     var onboarded: Bool
     /// The version whose notice was put off with "Later". Only the engine changes it.
     var update_skipped: String
+    /// The new features introduced already. Only the engine changes it.
+    var news_seen: [String]
     var expand_on_hover: Bool
     var hover_delay: Double
     var collapse_on_leave: Bool
@@ -341,6 +353,8 @@ struct Snapshot: Codable, Equatable {
     var empty: EmptyState?
     /// The guided setup, while it runs; absent otherwise.
     var setup: SetupInfo?
+    /// The page about a new feature, shown in place of the list.
+    var news: NewsPage?
     var sessions: [Card]
     var flash: ReqId?
     /// Sound files can be dropped on the pill and the panel.
@@ -354,6 +368,8 @@ struct Snapshot: Codable, Equatable {
     var next_wake_ms: UInt64?
     var quit: Bool
     var show_settings: Bool
+    /// The new feature to show the place of in that window; in one snapshot only.
+    var settings_place: String?
     /// Ask this address for the latest release now, once.
     var check_update: String?
     /// A newer version has been released.

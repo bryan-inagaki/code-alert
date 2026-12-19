@@ -184,6 +184,7 @@ final class PanelController: NSObject {
         holder.takes = new.takes_sounds
         soundsItem?.state = new.settings.sounds_on ? .on : .off
         if new.show_settings {
+            model.showPlace(new.settings_place)
             showSettings()
         }
         if new.open != old.open {

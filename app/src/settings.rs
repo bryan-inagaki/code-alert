@@ -49,6 +49,8 @@ pub struct Settings {
     pub onboarded: bool,
     /// The newer version whose notice the person put off with `Later` (ST8.6). Only the engine changes it.
     pub update_skipped: String,
+    /// The new features that were introduced already (Panel PN16). Only the engine changes it.
+    pub news_seen: BTreeSet<String>,
 
     // ---- Panel ----
     pub expand_on_hover: bool,
@@ -140,6 +142,7 @@ impl Default for Settings {
         Self {
             onboarded: false,
             update_skipped: String::new(),
+            news_seen: BTreeSet::new(),
             expand_on_hover: true,
             hover_delay: 0.15,
             collapse_on_leave: true,

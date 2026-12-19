@@ -25,7 +25,7 @@ A panel at the top of the screen that shows what your coding agents are doing.
 - Rust tests: `cd app && cargo test`. The bridge tests open a socket, which a
   sandboxed shell refuses.
 - Pictures without touching the desktop or real files:
-  `mac/.build/release/code-alert --screenshot FILE [--demo asks|cut|calm|busy|solo|empty|sound-choose] [--closed]`
+  `mac/.build/release/code-alert --screenshot FILE [--demo asks|cut|calm|busy|solo|empty|sound-choose|news-own_sounds] [--closed]`
   and `--settings-shot FILE [--tab agents|panel|sounds|shortcuts|about]`.
 - A recording of the real panel, for the README's film (test builds only):
   `sh docs/video/record/run.sh`, then `sh docs/video/record/encode.sh`. It runs
@@ -102,6 +102,9 @@ A panel at the top of the screen that shows what your coding agents are doing.
   `Updater.swift` does what the snapshot says and reports back; it never looks
   for a version by itself, shows no window, and does not start in a picture, a
   recording or a demo. The update key's private half is never in the repo.
+- A new feature worth showing gets a page in "What's new", in the change that adds it: its name at
+  the front of `FEATURES` (`whats_new.rs`), its words and its example in `WhatsNew.swift` (Panel
+  PN16). A fix does not.
 
 ## Setup notes
 

@@ -37,7 +37,7 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
 ## PN3. Opening and closing
 
 - **PN3.1 Hover.** With the setting `expand_on_hover` on, the closed panel opens when the pointer has stayed on the pill for `hover_delay` seconds without a break (0.15 to start with). The count starts again when the pointer leaves. Hover opens nothing while the pill is hidden. It opens the panel with no session listed too: the panel then says nothing is running, or shows setup while that is running (PN14), and shows that the app is there.
-- **PN3.2 Something to open for.** `has_content` is true when at least one session is listed or setup is running (PN14.1).
+- **PN3.2 Something to open for.** `has_content` is true when at least one session is listed, setup is running (PN14.1), or what is new is in the panel (PN16).
 - **PN3.3 Leaving.** A panel opened by hover closes when the pointer has been off it for 350 milliseconds without a break, provided the setting `collapse_on_leave` is on, no hold is running, and no text box in the panel has the keyboard. With `collapse_on_leave` off it stays open until closed by PN3.6.
 - **PN3.4 Manual.** A click on the pill, "Open Panel", or the open-and-close shortcut opens a closed panel and holds it open for 4 seconds. After the hold it follows PN3.3. A shortcut press that did not take effect while the panel was closed opens it the same way (see Approvals AP2.5).
 - **PN3.5 Typing.** While a text box in the panel has the keyboard, the panel is never closed by the pointer leaving, however it was opened.
@@ -47,7 +47,7 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
 - **PN3.9 Already looking.** With the setting `smart_suppression` on, the panel does not open by itself (PN3.7, PN3.8) while it is closed and the app in front is the app the session reported running in (its `__CFBundleIdentifier`). This does not apply to a session that reported a non-empty `REX_BLOCK` or `TMUX_PANE`, because one window then holds many sessions. The sound for the moment still plays.
 - **PN3.10 Hide when idle.** With the setting `hide_when_idle` on, the pill is hidden when the panel is closed and, for 30 seconds without a break, no session has been working or has needed the person. The count starts when the engine starts. A hidden pill comes back as soon as a session works or needs the person, or the panel is opened. The pill is never hidden while setup is running (PN14.1).
 - **PN3.11 Samples.** "Show samples" opens the panel and holds it open for 8 seconds (see Approvals AP3.4).
-- **PN3.12 Starting.** When the app is started with `greet` (Shell MA1.3), the panel is open from the start and held open: for 4 seconds; it then closes like a panel opened for a finished task (PN3.7), once the hold is over and the pointer has been off it for 350 milliseconds. While setup is running, PN14.11 says what closes it. The `app_start` sound plays as it opens, under the same rules as any moment (Settings ST4.1). Starting the app can then be seen and heard on every screen.
+- **PN3.12 Starting.** When the app is started with `greet` (Shell MA1.3), the panel is open from the start and held open: for 4 seconds; it then closes like a panel opened for a finished task (PN3.7), once the hold is over and the pointer has been off it for 350 milliseconds. While setup is running, PN14.11 says what closes it; while what is new is shown, PN16.3 does. The `app_start` sound plays as it opens, under the same rules as any moment (Settings ST4.1). Starting the app can then be seen and heard on every screen.
 
 ## PN4. The list
 
@@ -135,7 +135,7 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
 
 ## PN11. Nothing to show
 
-- **PN11.1 Empty.** When no session is listed and setup is not running (PN14.1), the snapshot carries `empty`, and the panel says nothing is running. `empty` offers nothing: its `connect` is always false.
+- **PN11.1 Empty.** When no session is listed, setup is not running (PN14.1) and no page about what is new is shown (PN16.2), the snapshot carries `empty`, and the panel says nothing is running. `empty` offers nothing: its `connect` is always false.
 - **PN11.2 Agents found but not connected.** `empty` lists by name every agent that was found on this Mac and has none of Code Alert's hooks in place. The list is filled only when the engine is live.
 
 ## PN12. The subagent list
@@ -159,6 +159,7 @@ Terms used throughout. The **panel** is Code Alert's window at the top of the sc
   - `update`, `update-installing`, `update-failed`: the sessions of `calm`, with a newer version known, on offer, being installed, or failed to install (Settings ST8.8);
   - `setup-welcome`, `setup-connect`, `setup-sounds`, `setup-behaviour`, `setup-tour`: setup at that step (PN14.12);
   - `sound-over`, `sound-bad`, `sound-choose`, `sound-aim`, `sound-set`: the sessions of `calm` with a sound being added at that stage (PN15), and `sound-asks`: those of `asks` with `choose`; `sound-kept`: two sounds of the person's own, for the Settings window, in `sound-row` and `sound-tab` with a file held over a moment's row and over the rest of the tab;
+  - `news-` and a feature's name (PN16.1): the page about it;
   - anything else: the sample sessions of Approvals AP3.
 - **PN13.3 Held open.** For a picture the panel can be set open or closed outright; set open, it is held open for an hour.
 
@@ -239,3 +240,22 @@ A person adds a sound of their own by dragging its file onto the pill or the ope
 - A question left unanswered keeps the panel open until it is answered or closed by hand. The sound is in the person's sounds meanwhile, and stays there if the app quits.
 - A pill hidden by `hide_when_idle` has no window to drop on. The Settings window is the way then.
 - Only files can be dropped, so a sound dragged out of an app that hands over something else is not taken.
+
+## PN16. What is new
+
+After an update, each new feature worth showing is introduced once in the open panel.
+
+- **PN16.1 When.** `FEATURES` (`whats_new.rs`) names the features that have a page, newest first; now `own_sounds` and `working_sound`. When the app is started with `greet` and setup does not run, those not in the setting `news_seen` get a page each, the newest three at most. With none, nothing of this section happens, so an update that only fixes things says nothing. Finishing setup for the first time (PN14.10) puts them all in `news_seen`: nothing is introduced as new to a new person.
+- **PN16.2 The page.** The snapshot carries `news`: the feature's name, the page's number from 1 and the count. The list is then empty, `empty` is absent, the header says `What’s new`, and there is no update notice (Settings ST8.5). Work that finishes meanwhile is not counted as seen (PN9.1).
+- **PN16.3 Staying.** The panel stays open, wherever the pointer is, until the person ends it: by `news_next` on the last page, `news_skip`, `news_settings`, or closing the panel by hand (PN3.6). The panel then closes, and every feature is put in `news_seen` and saved, so none comes back by itself. `news_next` and `news_back` turn the pages; `news_back` on the first does nothing.
+- **PN16.4 Requests come first.** While any request waits on a card `news` is absent and the panel shows the list as ever, from the same snapshot on; the actions of PN16.3 do nothing. For the first second a request is on its card no click answers it, as in PN15.12. When none waits any more the page comes back as it was, and for 1 second ignores those actions, which may have been meant for the card. A panel closed while a request waits ends it without it having been seen: it comes at the next start.
+- **PN16.5 A dropped sound.** A sound can be dropped on a page as on any open panel (PN15). The page is away while the moments are shown, and comes back after.
+- **PN16.6 In Settings.** `news_settings` also sets `show_settings` and, in the same one snapshot, `settings_place`: the name of the page's feature.
+- **PN16.7 Again.** `news_again` opens the panel on the newest three features, whatever `news_seen` says. While a request waits they come after it (PN16.4). It is ignored during setup, while a sound is being added, and in an engine where setup cannot run (PN14.1). Starting setup ends what is new.
+- **PN16.8 Nothing is fetched.** The words and the examples are part of the app. No request is made for them.
+
+**May miss:**
+
+- `Show in Settings` ends it on any page, so the pages after it are only found again from About.
+- Quitting the app while a page is shown leaves it unseen.
+- Someone who updates before finishing setup is not told what is new.

@@ -27,9 +27,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod new_sound;
+mod whats_new;
 mod working_sound;
 pub use new_sound::{MomentChoice, NewSoundView, SoundFile, SoundNote};
 use new_sound::NewSound;
+pub use whats_new::NewsView;
+use whats_new::News;
 use working_sound::AtWork;
 
 /// Seconds with no agent working before "hide when idle" hides the pill.
@@ -256,6 +259,14 @@ pub enum Act {
     SetupSkip,
     /// "Show Setup Again": start setup at its first step.
     SetupAgain,
+    /// What is new (PN16): on a page, or the end on the last.
+    NewsNext,
+    NewsBack,
+    NewsSkip,
+    /// "Show in Settings" on a page.
+    NewsSettings,
+    /// "Show" beside "What's new" in the About tab.
+    NewsAgain,
     /// The pill was clicked, or "Open Panel" chosen.
     Toggle,
     /// Escape was pressed in the panel.
@@ -653,6 +664,8 @@ pub struct AgentsView {
     pub custom_sounds: Vec<(String, String)>,
     /// What came of adding or removing one, for a few seconds.
     pub sound_note: Option<SoundNote>,
+    /// The features that "What's new" in the About tab shows again.
+    pub whats_new: Vec<&'static str>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -683,6 +696,8 @@ pub struct Snapshot {
     pub empty: Option<Empty>,
     /// The guided setup, while it runs.
     pub setup: Option<SetupView>,
+    /// The page about a new feature, shown in place of the list.
+    pub news: Option<NewsView>,
     pub sessions: Vec<Card>,
     /// A card whose answer did not take effect, to flash briefly.
     pub flash: Option<ReqId>,
@@ -704,6 +719,8 @@ pub struct Snapshot {
     pub quit: bool,
     /// Show the settings window now.
     pub show_settings: bool,
+    /// The new feature to show the place of in that window (PN16.6).
+    pub settings_place: Option<&'static str>,
     /// Ask this address for the latest release now, once, and report back with `latest_release`.
     pub check_update: Option<String>,
     /// A newer version has been released.
@@ -743,7 +760,7 @@ pub struct Config {
     /// "live" (the real thing), "samples" (the real thing plus made-up sessions) or "demo" (made-up sessions only,
     /// nothing read or written).
     pub mode: String,
-    /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy", "solo", "empty", "update" or "setup-" and a step name.
+    /// Which made-up sessions a demo shows: "", "asks", "cut", "calm", "busy", "solo", "empty", "update" "setup-" and a step name, or "news-" and a feature.
     pub demo: String,
     /// Open the panel once at the start. The app asks for this when a person started it.
     pub greet: bool,
@@ -796,6 +813,7 @@ pub struct Engine {
     made_up_sounds: Vec<String>,
     quit: bool,
     show_settings: bool,
+    settings_place: Option<&'static str>,
     /// A person started this copy, so it may look for a newer version. Recordings and pictures do not.
     looks_for_updates: bool,
     /// When to ask next; nothing yet means at the first chance.
@@ -825,6 +843,8 @@ pub struct Engine {
     greeted: bool,
     /// The setup step, as a place in `SETUP_STEPS`, while setup runs. Kept in memory only.
     setup: Option<usize>,
+    /// What is new, while it is in the open panel.
+    news: Option<News>,
     /// The tour, while its step is shown.
     tour: Option<Tour>,
     /// Labels handed to the tour's requests so far.
@@ -871,6 +891,7 @@ impl Engine {
                     store
                 }
                 "empty" => Store::default(),
+                d if d.starts_with("news-") => demo_store_calm(now),
                 // The sessions of "calm", with a made-up newer version known (Settings ST8.8).
                 "update" | "update-installing" | "update-failed" => demo_store_calm(now),
                 // A sound being added, over the same sessions or over the requests of "asks".
@@ -898,6 +919,9 @@ impl Engine {
             }
             if let Some(step) = config.demo.strip_prefix("setup-").and_then(|n| SETUP_STEPS.iter().position(|s| *s == n)) {
                 engine.show_setup_picture(step, now);
+            }
+            if let Some(feature) = config.demo.strip_prefix("news-") {
+                engine.show_news_picture(feature, now);
             }
             if let Some(stage) = config.demo.strip_prefix("sound-") {
                 engine.show_sound_picture(stage, now);
@@ -973,6 +997,7 @@ impl Engine {
             made_up_sounds: vec![],
             quit: false,
             show_settings: false,
+            settings_place: None,
             looks_for_updates: false,
             update_next: None,
             update: None,
@@ -989,6 +1014,7 @@ impl Engine {
             word_relaunch: false,
             greeted: false,
             setup: None,
+            news: None,
             tour: None,
             tour_asked: 0,
             was_aside: false,
@@ -1180,6 +1206,10 @@ impl Engine {
     /// Finishing or skipping: the person is set up, and a launch no longer starts setup.
     fn finish_setup(&mut self, now: Instant) {
         self.set_step(None, now);
+        if !self.settings.onboarded {
+            // Everything is new to a new person, so nothing is introduced as new later (PN16.1).
+            self.all_seen();
+        }
         self.settings.onboarded = true;
         self.save_settings();
         // The panel was there for setup: it closes at once, kept or not (PN14.11).
@@ -1492,7 +1522,8 @@ impl Engine {
     fn press(&mut self, press: Press, now: Instant) -> bool {
         // While a moment is picked, a request that arrives takes the place the moments were drawn
         // in: for a second no click on it counts, since it may be one meant for a moment (PN15.12).
-        if let (true, Press::Click(target, _)) = (self.choosing_moment(), &press) {
+        // The same goes for a page about a new feature (PN16.4).
+        if let (true, Press::Click(target, _)) = (self.choosing_moment() || self.news.is_some(), &press) {
             let new = |p: &Pending| p.conn == target.conn && now.saturating_duration_since(p.since) < STEADY;
             if self.store.find(&target.session).and_then(|s| s.pending.as_ref()).is_some_and(new) {
                 self.flash = Some((target.clone(), now));
@@ -1609,6 +1640,11 @@ impl Engine {
             Act::SetupBack => self.setup_back(now),
             Act::SetupSkip => self.setup_skip(now),
             Act::SetupAgain => self.setup_again(now),
+            Act::NewsNext => self.turn_news(1, now),
+            Act::NewsBack => self.turn_news(-1, now),
+            Act::NewsSkip => self.skip_news(now),
+            Act::NewsSettings => self.news_to_settings(now),
+            Act::NewsAgain => self.news_again(now),
             Act::Toggle => self.toggle(now),
             Act::Escape => {
                 if self.open {
@@ -1634,6 +1670,7 @@ impl Engine {
             Act::SetSettings { mut settings } => {
                 // The version put off with "Later" is the engine's to change, not the window's (ST1.5).
                 settings.update_skipped = self.settings.update_skipped.clone();
+                settings.news_seen = self.settings.news_seen.clone();
                 if *settings != self.settings {
                     self.settings = *settings;
                     self.save_settings();
@@ -1902,6 +1939,7 @@ impl Engine {
         if self.setup_can_run() && !self.settings.onboarded {
             self.setup = Some(0);
         }
+        self.greet_news();
         self.open = true;
         self.opened = Opened::Done;
         // Opened at the start for setup: kept (PN14.11).
@@ -1967,6 +2005,7 @@ impl Engine {
         // While a version is being installed the notice stays, whatever the switch and "Later" say (ST8.14).
         let card = (self.installing() || (self.settings.check_for_updates && update::past(&version, &self.settings.update_skipped)))
             && !self.setup_running()
+            && self.news.is_none()
             && self.new_sound.is_none()
             && !self.store.sessions.iter().any(|s| s.pending.is_some());
         let part = match self.install {
@@ -1985,7 +2024,7 @@ impl Engine {
     }
 
     fn has_content(&self) -> bool {
-        !self.store.sessions.is_empty() || self.setup_running()
+        !self.store.sessions.is_empty() || self.setup_running() || self.news.is_some()
     }
 
     /// Records which cards the front end found on screen, and marks their text as read where it can all be seen.
@@ -2042,6 +2081,8 @@ impl Engine {
             && !pinned
             && !typing
             && match self.opened {
+                // What is new stays until it is dealt with (PN16.3).
+                _ if self.news.is_some() => false,
                 // Kept for setup: open while setup is not aside (PN14.11).
                 _ if kept && !self.aside() => false,
                 Opened::Attention => !waiting || self.attention_dismissed,
@@ -2076,10 +2117,12 @@ impl Engine {
             self.act(a, now);
             // An answer that ends aside guards the actions after it in the same call too.
             self.watch_aside(now);
+            self.watch_news(now);
         }
         self.tick_new_sound(now);
         self.housekeeping(now);
         self.watch_aside(now);
+        self.watch_news(now);
         // The pointer is still where the panel was when a sound is done with: that is no hover.
         if self.open || !had_sound || self.new_sound.is_some() {
             self.follow_pointer(input.pointer_in, input.typing, now);
@@ -2088,8 +2131,8 @@ impl Engine {
         self.tick_tour(now);
         // A panel the person opened, or put the pointer in, has been looked at. One that opened by
         // itself and closed again has not: nobody may have been there.
-        if self.choosing_moment() {
-            // The moments took the place of what has finished, so nothing listed before counts either.
+        if self.choosing_moment() || self.news.is_some() {
+            // The moments, or what is new, took the place of what has finished, so nothing listed before counts either.
             self.looked = false;
         } else if self.open && (input.pointer_in || matches!(self.opened, Opened::Hover | Opened::Manual)) {
             self.looked = true;
@@ -2569,6 +2612,7 @@ impl Engine {
                 .map(|id| (id.clone(), sound::label(&id)))
                 .collect(),
             sound_note: self.sound_note.as_ref().map(|(note, _)| note.clone()),
+            whats_new: whats_new::latest(),
         }
     }
 
@@ -2587,7 +2631,9 @@ impl Engine {
         let waiting = store.waiting_count();
         let working = store.working_count();
         let stalled = store.sessions.iter().filter(|s| self.stalled(s, now).is_some()).count();
-        let summary = if store.sessions.is_empty() {
+        let summary = if self.news_view().is_some() {
+            "What’s new".to_string()
+        } else if store.sessions.is_empty() {
             "Code Alert".to_string()
         } else if waiting > 0 {
             format!("{waiting} waiting for you")
@@ -2600,11 +2646,12 @@ impl Engine {
         };
         // Setup takes the place of the empty panel, and nothing offers to connect outside it.
         let choosing = self.choosing_moment();
-        let empty = (store.sessions.is_empty() && !self.setup_running() && !choosing).then(|| Empty { connect: false, found: self.unconnected() });
+        let news = self.news_view();
+        let empty = (store.sessions.is_empty() && !self.setup_running() && !choosing && news.is_none()).then(|| Empty { connect: false, found: self.unconnected() });
         let setup = self.setup_view();
         // While a moment is picked for a sound, only what waits for the person is listed above the
         // moments. Requests come first anyway, so none of them moves (PN15.6).
-        let listed = store.ordered().into_iter().filter(|&i| !choosing || store.sessions[i].pending.is_some());
+        let listed = store.ordered().into_iter().filter(|&i| !(choosing || news.is_some()) || store.sessions[i].pending.is_some());
         let sessions = listed.enumerate().map(|(place, i)| self.card_of(&store.sessions[i], place == 0, now)).collect();
         let approval_waiting = store.sessions.iter().any(|s| s.pending.as_ref().map(|p| p.ask != Ask::Question).unwrap_or(false));
         Snapshot {
@@ -2618,10 +2665,11 @@ impl Engine {
             middle_w,
             has_notch: self.screen.notch_w > 0.0,
             summary,
-            summary_need: waiting > 0 || stalled > 0,
+            summary_need: (waiting > 0 || stalled > 0) && news.is_none(),
             pill,
             empty,
             setup,
+            news,
             sessions,
             flash: self.flash.as_ref().map(|(r, _)| ReqId::of(r)),
             takes_sounds: self.takes_sounds(),
@@ -2634,6 +2682,7 @@ impl Engine {
             next_wake_ms: self.next_wake(now).map(|d| d.as_millis() as u64),
             quit: self.quit,
             show_settings: std::mem::take(&mut self.show_settings),
+            settings_place: self.settings_place.take(),
             check_update,
             update: update_note,
             update_check,
@@ -2680,14 +2729,14 @@ mod tests {
     use serde_json::json;
 
     fn engine(store: Store, now: Instant) -> Engine {
-        let settings = Settings { onboarded: true, ..Default::default() };
+        let settings = Settings { onboarded: true, news_seen: whats_new::seen(), ..Default::default() };
         Engine::with(false, PathBuf::from("/nonexistent-code-alert-home"), settings, store, None, now)
     }
 
     /// An engine on a notch screen that has found an agent it is not connected to. It is marked
     /// live so that the offer to connect is made, but it has no sounds and its hooks were "just checked".
     fn before_setup(onboarded: bool, now: Instant) -> Engine {
-        let settings = Settings { onboarded, ..Default::default() };
+        let settings = Settings { onboarded, news_seen: whats_new::seen(), ..Default::default() };
         let mut e = Engine::with(false, PathBuf::from("/nonexistent-code-alert-home"), settings, Store::default(), None, now);
         e.live = true;
         e.last_hook_check = Some(now);
@@ -3383,7 +3432,7 @@ mod setup_tests {
     }
 
     fn with_onboarded(home: &Path) {
-        Settings { onboarded: true, ..Default::default() }.save(&paths::settings_path(home));
+        Settings { onboarded: true, news_seen: whats_new::seen(), ..Default::default() }.save(&paths::settings_path(home));
     }
 
     fn real_session(store: &mut Store, session: &str, now: Instant) {
@@ -4610,7 +4659,7 @@ mod update_tests {
     }
 
     fn onboarded(home: &Path, skipped: &str) {
-        Settings { onboarded: true, update_skipped: skipped.into(), ..Default::default() }.save(&paths::settings_path(home));
+        Settings { onboarded: true, news_seen: whats_new::seen(), update_skipped: skipped.into(), ..Default::default() }.save(&paths::settings_path(home));
     }
 
     /// A live engine over `home` as `start` makes it: by a person (`greet`, so it looks) or not.
@@ -4764,7 +4813,7 @@ mod update_tests {
     fn check_now_asks_at_once_also_with_the_switch_off() {
         let now = Instant::now();
         let h = home("now-off");
-        Settings { onboarded: true, check_for_updates: false, ..Default::default() }.save(&paths::settings_path(&h));
+        Settings { onboarded: true, news_seen: whats_new::seen(), check_for_updates: false, ..Default::default() }.save(&paths::settings_path(&h));
         let mut e = live(&h, true, now);
         let snap = e.update(Input::default(), now);
         assert_eq!((snap.check_update, snap.update_check), (None, None), "nothing before it");
@@ -5328,7 +5377,7 @@ mod update_tests {
     fn while_installing_the_news_is_held_and_no_look_is_asked_for() {
         let now = Instant::now();
         let h = home("held");
-        Settings { onboarded: true, update_skipped: "99.0.0".into(), check_for_updates: false, ..Default::default() }.save(&paths::settings_path(&h));
+        Settings { onboarded: true, news_seen: whats_new::seen(), update_skipped: "99.0.0".into(), check_for_updates: false, ..Default::default() }.save(&paths::settings_path(&h));
         let mut e = live(&h, true, now);
         let snap = act(&mut e, Act::CheckUpdateNow, now);
         assert!(snap.check_update.is_some());

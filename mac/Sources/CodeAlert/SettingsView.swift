@@ -18,6 +18,9 @@ struct SettingsView: View {
         }
         .padding(.top, 8)
         .frame(minWidth: 620, minHeight: 420)
+        .onChange(of: model.settingsPlace, initial: true) { _, place in
+            if place != nil { tab = "sounds" }
+        }
     }
 }
 
@@ -263,6 +266,7 @@ private struct SoundsTab: View {
     var body: some View {
         let s = model.snap.settings
         let agents = model.snap.agents
+        ScrollViewReader { scroll in
         Form {
             Section("Sounds") {
                 Switch(label: "Play sounds", value: model.binding(\.sounds_on))
@@ -308,6 +312,12 @@ private struct SoundsTab: View {
         .formStyle(.grouped)
         // Anywhere but on a moment, a sound is only added.
         .dropDestination(for: URL.self) { files, _ in take(files, for: "") } isTargeted: { over = $0 ? "" : over == "" ? nil : over }
+        .onChange(of: model.settingsPlace, initial: true) { _, place in
+            guard let place else { return }
+            // Once the form has been laid out.
+            DispatchQueue.main.async { scroll.scrollTo(place, anchor: .center) }
+        }
+        }
     }
 
     /// Hands each file to the engine, which decides whether it is taken (Settings ST3.9).
@@ -368,7 +378,8 @@ private struct SoundsTab: View {
                 Spacer()
                 Button("Add Sound…") { choose(for: "") }.opacity(over == "" ? 0 : 1)
             }
-            .modifier(DropMark(held: over == "", landed: false, badge: "Drop to add"))
+            .modifier(DropMark(held: over == "", landed: model.settingsPlace == "own_sounds", badge: "Drop to add"))
+            .id("own_sounds")
         }
     }
 
@@ -435,7 +446,8 @@ private struct SoundsTab: View {
                 Text(help)
             }
         }
-        .modifier(DropMark(held: over == key, landed: note?.moment == key, badge: "Drop to use here"))
+        .modifier(DropMark(held: over == key, landed: note?.moment == key || (key == "working" && model.settingsPlace == "working_sound"), badge: "Drop to use here"))
+        .id(key == "working" ? "working_sound" : key)
         // While a file is over one moment, the others step back.
         .opacity(over.map { $0.isEmpty || $0 == key } ?? true ? 1 : 0.4)
         // The whole row takes the drop, with the room above and below what is in it.
@@ -563,6 +575,14 @@ private struct AboutTab: View {
                     .foregroundStyle(.secondary)
             }
             Section("Try it") {
+                if !agents.whats_new.isEmpty {
+                    LabeledContent {
+                        Button("Show") { model.send("news_again") }
+                    } label: {
+                        Text("What’s new")
+                        Text(agents.whats_new.compactMap { NewsWords.of($0)?.title }.joined(separator: " · "))
+                    }
+                }
                 LabeledContent("Go through setup again: connecting agents, sounds, and a short tour in the panel.") {
                     Button("Show Setup Again") { model.send("setup_again") }
                 }

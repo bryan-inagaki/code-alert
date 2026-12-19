@@ -172,6 +172,8 @@ struct OpenPanel: View {
     @State private var footerHeight: CGFloat = 0
     /// The update notice's height with its margins, while it shows (MA18.1).
     @State private var noticeHeight: CGFloat = 0
+    /// The bottom row of a page about a new feature, while it shows (MA21.2).
+    @State private var newsFooterHeight: CGFloat = 0
 
     var body: some View {
         let s = model.snap
@@ -191,6 +193,9 @@ struct OpenPanel: View {
                     }
                     if let step {
                         SetupContent(model: model, setup: step)
+                    }
+                    if let news = s.news {
+                        NewsContent(model: model, page: news)
                     }
                     if let empty = s.empty {
                         EmptyCard(model: model, empty: empty)
@@ -224,6 +229,11 @@ struct OpenPanel: View {
                 SetupFooter(model: model, setup: step)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { footerHeight = $0; report(step: true) }
             }
+            if let news = s.news {
+                NewsFooter(model: model, page: news)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newsFooterHeight = $0; report(step: step != nil) }
+                    .onDisappear { newsFooterHeight = 0; report(step: step != nil) }
+            }
             // Under the list and always in view: the list scrolls above it (MA18.1).
             if let update = s.update, update.card {
                 UpdateNotice(model: model, update: update)
@@ -241,7 +251,7 @@ struct OpenPanel: View {
     /// and the update notice with its margins.
     private func report(step: Bool) {
         let notice = model.snap.update?.card == true ? noticeHeight : 0
-        model.contentHeight = listHeight + (step ? titleHeight + footerHeight : 0) + notice
+        model.contentHeight = listHeight + (step ? titleHeight + footerHeight : 0) + (model.snap.news == nil ? 0 : newsFooterHeight) + notice
     }
 }
 
