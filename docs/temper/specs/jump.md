@@ -18,7 +18,7 @@
 - **JP2.1 Name.** The tag is the short name of the place, shown on the session's row. It is the first of these that applies:
   - `T3 Code`, for a session in T3 Code (JP1.2).
   - `Rex`, for a session in a Rex pane (JP1.3).
-  - By `__CFBundleIdentifier`: `com.apple.Terminal` is `Terminal`, `com.googlecode.iterm2` is `iTerm`, `com.mitchellh.ghostty` is `Ghostty`, `dev.warp.Warp-Stable` is `Warp`, `net.kovidgoyal.kitty` is `kitty`, `com.github.wez.wezterm` is `WezTerm`, `org.alacritty` is `Alacritty`, `com.microsoft.VSCode` is `VS Code`, `dev.zed.Zed` is `Zed`, `co.zeit.hyper` is `Hyper`, any id starting with `com.todesktop.` is `Cursor`, any id starting with `com.jetbrains.` is `JetBrains`.
+  - By `__CFBundleIdentifier`: `com.apple.Terminal` is `Terminal`, `com.googlecode.iterm2` is `iTerm`, `com.mitchellh.ghostty` is `Ghostty`, `com.cmuxterm.app` is `cmux` (it reports `TERM_PROGRAM` as `ghostty`), `dev.warp.Warp-Stable` is `Warp`, `net.kovidgoyal.kitty` is `kitty`, `com.github.wez.wezterm` is `WezTerm`, `org.alacritty` is `Alacritty`, `com.microsoft.VSCode` is `VS Code`, `dev.zed.Zed` is `Zed`, `co.zeit.hyper` is `Hyper`, any id starting with `com.todesktop.` is `Cursor`, any id starting with `com.jetbrains.` is `JetBrains`.
   - By `TERM_PROGRAM`: `Apple_Terminal` is `Terminal`, `iTerm.app` is `iTerm`, `ghostty` is `Ghostty`, `WarpTerminal` is `Warp`, `vscode` is `VS Code`, `WezTerm` is `WezTerm`, `kitty` is `kitty`, `tmux` is `tmux`, `zed` is `Zed`.
   - Any other `TERM_PROGRAM` that is not empty: its value with `.app` removed from the end.
   - Otherwise there is no tag.

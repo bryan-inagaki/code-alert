@@ -22,6 +22,8 @@ pub fn host_name(ctx: &BridgeContext) -> String {
         "com.apple.Terminal" => "Terminal",
         "com.googlecode.iterm2" => "iTerm",
         "com.mitchellh.ghostty" => "Ghostty",
+        // Built on Ghostty, and says so in TERM_PROGRAM.
+        "com.cmuxterm.app" => "cmux",
         "dev.warp.Warp-Stable" => "Warp",
         "net.kovidgoyal.kitty" => "kitty",
         "com.github.wez.wezterm" => "WezTerm",
@@ -374,6 +376,13 @@ mod tests {
     fn rex_is_brought_forward_after_its_pane() {
         let c = ctx(&[("REX_BLOCK", "block:01a2"), ("TERM_PROGRAM", "rex")], "");
         assert_eq!(plan(&c).last().unwrap(), &("open".to_string(), vec!["-b".to_string(), "com.superlogical.rex".to_string()]));
+    }
+
+    #[test]
+    fn cmux_is_not_taken_for_the_ghostty_it_is_built_on() {
+        let c = ctx(&[("TERM_PROGRAM", "ghostty"), ("__CFBundleIdentifier", "com.cmuxterm.app")], "");
+        assert_eq!(host_name(&c), "cmux");
+        assert_eq!(plan(&c), vec![("open".to_string(), vec!["-b".to_string(), "com.cmuxterm.app".to_string()])]);
     }
 
     #[test]
