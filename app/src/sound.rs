@@ -7,6 +7,9 @@ use std::time::{Duration, Instant};
 
 pub struct Sounds {
     last: Option<(String, Instant)>,
+    /// The repeating sound's name and file. Asked for with every snapshot, and finding one of the
+    /// app's own means reading the whole file to compare it.
+    looped: Option<(String, PathBuf)>,
     /// When false nothing is ever played (used for the preview picture).
     pub live: bool,
 }
@@ -23,8 +26,12 @@ pub(crate) fn minute_of_day() -> u32 {
 
 const CUSTOM_EXTENSIONS: &[&str] = &[".wav", ".aif", ".aiff", ".caf", ".m4a", ".mp3"];
 
+fn name_safe(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '\\']) && !name.contains("..") && !name.chars().any(char::is_control)
+}
+
 fn custom_name_ok(name: &str) -> bool {
-    if name.is_empty() || name.starts_with('.') || name.contains(['/', '\\']) || name.contains("..") || name.chars().any(char::is_control) {
+    if !name_safe(name) || name.starts_with('.') {
         return false;
     }
     let lower = name.to_lowercase();
@@ -46,7 +53,7 @@ pub fn custom_sounds(dir: &Path) -> Vec<String> {
 /// Where the player can find a sound. Code Alert's own are part of the program, so they are put in
 /// the person's temporary folder first.
 pub fn sound_file(name: &str, dir: &Path) -> Option<PathBuf> {
-    if name.is_empty() || name == "Off" || name.contains(['/', '\\']) || name.contains("..") || name.chars().any(char::is_control) {
+    if name == "Off" || !name_safe(name) {
         return None;
     }
     if let Some((_, file, sound, _)) = OWN_SOUNDS.iter().find(|(n, ..)| *n == name) {
@@ -69,22 +76,42 @@ pub fn sound_file(name: &str, dir: &Path) -> Option<PathBuf> {
 
 impl Sounds {
     pub fn new(live: bool) -> Self {
-        Self { last: None, live }
+        Self { last: None, looped: None, live }
     }
 
-    /// Remembers nothing, so a repeating sound can ask again and again.
-    pub fn file(&self, moment: &str, settings: &Settings, dir: &Path) -> Option<(PathBuf, f32)> {
-        if !self.live || !settings.sounds_on || settings.is_quiet(minute_of_day()) {
+    fn silent(&self, settings: &Settings) -> bool {
+        !self.live || !settings.sounds_on || settings.is_quiet(minute_of_day())
+    }
+
+    fn file(&self, moment: &str, settings: &Settings, dir: &Path) -> Option<(PathBuf, f32)> {
+        if self.silent(settings) {
             return None;
         }
         let file = sound_file(settings.sounds.get(moment)?, dir)?;
         Some((file, settings.volume.clamp(0.0, 1.0)))
     }
 
+    /// Unlike `pick`, does not hold back a repeat, so a repeating sound can ask again and again.
+    pub fn looped(&mut self, moment: &str, settings: &Settings, dir: &Path) -> Option<(PathBuf, f32)> {
+        if self.silent(settings) {
+            return None;
+        }
+        let name = settings.sounds.get(moment)?;
+        let file = match &self.looped {
+            Some((n, f)) if n == name && f.is_file() => f.clone(),
+            _ => {
+                let f = sound_file(name, dir)?;
+                self.looped = Some((name.clone(), f.clone()));
+                f
+            }
+        };
+        Some((file, settings.volume.clamp(0.0, 1.0)))
+    }
+
     /// The sound to play for `moment` and how loud, or nothing when sounds are off, it is quiet
     /// hours, or the same moment just played.
     pub fn pick(&mut self, moment: &str, settings: &Settings, dir: &Path) -> Option<(PathBuf, f32)> {
-        if !self.live || !settings.sounds_on || settings.is_quiet(minute_of_day()) {
+        if self.silent(settings) {
             return None;
         }
         // The same moment twice within a second is one sound.

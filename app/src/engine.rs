@@ -614,6 +614,7 @@ pub struct AgentsView {
     pub own_sounds: Vec<String>,
     pub system_sounds: Vec<String>,
     pub custom_sounds: Vec<String>,
+    pub sounds_dir: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -2467,6 +2468,7 @@ impl Engine {
             system_sounds: SYSTEM_SOUNDS.iter().map(|s| s.to_string()).collect(),
             // A picture or demo reads no files, and this folder is the person's own.
             custom_sounds: if self.live { crate::sound::custom_sounds(&paths::sounds_dir(&self.home)) } else { Vec::new() },
+            sounds_dir: paths::sounds_dir(&self.home).display().to_string(),
         }
     }
 
@@ -2490,7 +2492,7 @@ impl Engine {
         if !on || !self.live {
             return None;
         }
-        let (file, volume) = self.sounds.file("working", &self.settings, &paths::sounds_dir(&self.home))?;
+        let (file, volume) = self.sounds.looped("working", &self.settings, &paths::sounds_dir(&self.home))?;
         Some(PlaySound { path: file.display().to_string(), volume })
     }
 
@@ -3288,6 +3290,32 @@ mod tests {
         assert_eq!(the_loop(&e.update(Input::default(), t0)), Some((wave_file(), 0.5)));
         agent_event(&mut e, "a", "Stop", t0);
         assert_eq!(the_loop(&e.update(Input::default(), t0)), None);
+    }
+
+    #[test]
+    fn loop_sound_reaches_the_front_end_as_loop_and_is_left_out_when_none() {
+        let t0 = Instant::now();
+        let mut e = loop_engine("json", |_| {}, t0);
+        let quiet = serde_json::to_value(e.update(Input::default(), t0)).unwrap();
+        assert!(quiet.get("loop").is_none());
+        agent_event(&mut e, "a", "UserPromptSubmit", t0);
+        let busy = serde_json::to_value(e.update(Input::default(), t0)).unwrap();
+        assert_eq!(busy["loop"]["path"], json!(wave_file()));
+    }
+
+    #[test]
+    fn loop_sound_follows_a_newly_chosen_sound() {
+        let t0 = Instant::now();
+        let mut e = loop_engine("rechosen", |_| {}, t0);
+        agent_event(&mut e, "a", "UserPromptSubmit", t0);
+        assert_eq!(the_loop(&e.update(Input::default(), t0)).map(|l| l.0), Some(wave_file()));
+        let dir = paths::sounds_dir(&e.home);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("barrel.wav"), b"RIFF").unwrap();
+        e.settings.sounds.insert("working".into(), "barrel.wav".into());
+        assert_eq!(the_loop(&e.update(Input::default(), t0)).map(|l| l.0), Some(dir.join("barrel.wav").display().to_string()));
+        std::fs::remove_file(dir.join("barrel.wav")).unwrap();
+        assert_eq!(the_loop(&e.update(Input::default(), t0)), None, "a chosen file that is gone plays nothing");
     }
 
     #[test]

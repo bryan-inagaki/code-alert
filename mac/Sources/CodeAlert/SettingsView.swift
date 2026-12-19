@@ -236,7 +236,7 @@ private struct SoundsTab: View {
                         soundRow(key: moment[0], name: moment[1], help: moment[2], agents: agents)
                     }
                 }
-                Button("Open Sounds Folder") { openSoundsFolder() }
+                Button("Open Sounds Folder") { openSoundsFolder(agents.sounds_dir) }
             }
             Section("Quiet hours") {
                 Switch(label: "No sounds during quiet hours", help: "The range may cross midnight.", value: model.binding(\.quiet_hours))
@@ -270,9 +270,8 @@ private struct SoundsTab: View {
         .formStyle(.grouped)
     }
 
-    private func openSoundsFolder() {
-        let home = ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
-        let url = URL(fileURLWithPath: home).appendingPathComponent(".code-alert/sounds", isDirectory: true)
+    private func openSoundsFolder(_ path: String) {
+        let url = URL(fileURLWithPath: path, isDirectory: true)
         try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }

@@ -229,25 +229,6 @@ struct AgentRow: Codable, Equatable, Identifiable {
     var note: String?
 }
 
-/// A value that an older snapshot or settings file leaves out reads as its default.
-protocol AbsentDefault { associatedtype Value: Codable & Equatable; static var value: Value { get } }
-enum AbsentFalse: AbsentDefault { static var value: Bool { false } }
-enum AbsentEmpty: AbsentDefault { static var value: [String] { [] } }
-
-@propertyWrapper
-struct Absent<D: AbsentDefault>: Codable, Equatable {
-    var wrappedValue: D.Value
-    init(wrappedValue: D.Value) { self.wrappedValue = wrappedValue }
-    init(from decoder: Decoder) throws { wrappedValue = try decoder.singleValueContainer().decode(D.Value.self) }
-    func encode(to encoder: Encoder) throws { var c = encoder.singleValueContainer(); try c.encode(wrappedValue) }
-}
-
-extension KeyedDecodingContainer {
-    func decode<D: AbsentDefault>(_ type: Absent<D>.Type, forKey key: Key) throws -> Absent<D> {
-        try decodeIfPresent(type, forKey: key) ?? Absent(wrappedValue: D.value)
-    }
-}
-
 struct AgentsView: Codable, Equatable {
     var found: [AgentRow]
     var absent: [String]
@@ -259,7 +240,8 @@ struct AgentsView: Codable, Equatable {
     var sound_moments: [[String]]
     var own_sounds: [String]
     var system_sounds: [String]
-    @Absent<AbsentEmpty> var custom_sounds: [String]
+    var custom_sounds: [String]
+    var sounds_dir: String
 }
 
 struct PlaySound: Codable, Equatable {
@@ -299,7 +281,7 @@ struct Settings: Codable, Equatable {
     var volume: Double
     var sounds: [String: String]
     var sound_set: Int
-    @Absent<AbsentFalse> var working_loop: Bool
+    var working_loop: Bool
     var quiet_hours: Bool
     var quiet_from: Int
     var quiet_until: Int

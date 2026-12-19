@@ -246,6 +246,7 @@ final class AppModel: ObservableObject {
     /// Settings ST4.7, Shell MA1.9: the engine decides what loops; this only follows it.
     private func follow(loop: PlaySound?) {
         guard let loop else {
+            if looping != nil { debug("loop stops") }
             looping?.sound.stop()
             looping = nil
             return
@@ -259,7 +260,7 @@ final class AppModel: ObservableObject {
         guard let s = NSSound(contentsOfFile: loop.path, byReference: true) else { return }
         s.volume = Float(loop.volume)
         s.loops = true
-        s.play()
+        debug("loop plays \(loop.path): \(s.play())")
         looping = (loop.path, s)
     }
 
