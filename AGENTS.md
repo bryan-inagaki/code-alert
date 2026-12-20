@@ -52,9 +52,11 @@ A panel at the top of the screen that shows what your coding agents are doing.
   nothing. `--urgent` is for a fix that cannot wait for tomorrow.
 - A merge is not a release. Changes merge to `main` as they are finished, and
   a release is whatever `main` holds when it is made: at most one a day, on no
-  fixed day (Shell MA15.10). Put every pull request and issue in the GitHub
-  milestone `Next release`, and label a pull request `feature` or `bug` so the
-  release's notes can be drafted from it (`.github/release.yml`). Do not raise
+  fixed day (Shell MA15.10). Put every pull request in the GitHub milestone
+  `Next release`, and label it `feature` or `bug` so the release's notes can
+  be drafted from it (`.github/release.yml`). A new issue goes in the
+  milestone `Backlog`; it moves to `Next release` when work on it starts, so
+  `Next release` holds only what will ship. Do not raise
   the version in `app/Cargo.toml` in a pull request that does anything else:
   it is raised once, in its own pull request, when a release is made, and
   `Next release` is renamed to that version then.
