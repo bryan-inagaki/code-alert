@@ -15,8 +15,9 @@ Look at what merged since the last release: the milestone `Next release`, or
 
 ## 2. Close the list
 
-On GitHub, rename the milestone `Next release` to `VERSION`. Make a new milestone `Next release`
-and move anything still open into it, so the `VERSION` milestone has nothing open.
+On GitHub, rename the milestone `Next release` to `VERSION`. Make a new milestone `Next release`.
+Move any issue still open into `Backlog`, and any pull request still open into the new
+`Next release`, so the `VERSION` milestone has nothing open.
 
 Write the notes now, from what is in the milestone, and agree them before building: what is new,
 what is fixed, in plain words, for the people who use the app. Keep them in
