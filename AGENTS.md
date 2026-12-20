@@ -60,6 +60,9 @@ A panel at the top of the screen that shows what your coding agents are doing.
   the version in `app/Cargo.toml` in a pull request that does anything else:
   it is raised once, in its own pull request, when a release is made, and
   `Next release` is renamed to that version then.
+- `sh mac/scripts/ship.sh VERSION` runs the release from the build to a draft on GitHub, asking
+  before each step that cannot be taken back, and never publishes. Agents do not run it; it
+  refuses to run outside a terminal or inside an agent.
 - The release build is `sh mac/scripts/release-build.sh`, with the releaser's own values in
   `mac/release.local` (ignored by git; never commit it or copy its values into the repo).
 - The steps of a release, in order, are in `docs/releasing.md`. The maintainer
