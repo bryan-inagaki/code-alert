@@ -1291,6 +1291,13 @@ impl Store {
                 s.detail.clear();
                 s.set_phase(Phase::Thinking, now);
             }
+            // The agent's own reviewer answers this one: a sign of life, and nothing for the person.
+            Kind::Permission if env.ctx.auto_review => {
+                if let Some(id) = n.agent_id.clone() {
+                    s.subagent_mut(&id, n.agent_type.as_deref(), None, now).updated = now;
+                    s.heard_at_work(&id, now);
+                }
+            }
             Kind::Permission => {
                 let tool = n.tool.clone().unwrap_or_else(|| "action".into());
                 let (verb, detail) = tool_summary(&tool, &n.tool_input);
@@ -2416,6 +2423,24 @@ mod tour_tests {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_request_the_agents_own_reviewer_decides_asks_nobody() {
+        let (mut st, s, now) = (Store::default(), Settings::default(), Instant::now());
+        st.apply(&env("codex", "UserPromptSubmit", json!({"session_id":"s","prompt":"go"}), false), 0, &s, now);
+        let phase = st.sessions[0].phase;
+        let mut reviewed = env("codex", "PermissionRequest", json!({"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}), false);
+        reviewed.ctx.auto_review = true;
+        let fx = st.apply(&reviewed, 1, &s, now + Duration::from_secs(1));
+        assert!(fx.is_empty(), "{fx:?}");
+        assert!(st.sessions[0].pending.is_none());
+        assert_eq!(st.sessions[0].phase, phase);
+        assert_eq!(st.sessions[0].updated, now + Duration::from_secs(1));
+        // The next one, which the person decides, is asked as ever.
+        let mine = env("codex", "PermissionRequest", json!({"session_id":"s","tool_name":"Bash","tool_input":{"command":"ls"}}), true);
+        assert!(!st.apply(&mine, 2, &s, now).is_empty());
+        assert_eq!(st.sessions[0].phase, Phase::NeedsApproval);
+    }
 
     fn env(source: &str, event: &str, payload: Value, wait: bool) -> Envelope {
         Envelope { v: 1, source: source.into(), event: event.into(), payload, ctx: BridgeContext::default(), wait }

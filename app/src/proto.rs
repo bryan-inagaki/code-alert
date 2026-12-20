@@ -28,6 +28,9 @@ pub struct BridgeContext {
     /// request is then one the person has not seen in full.
     #[serde(default)]
     pub cut: u64,
+    /// The agent's own automatic reviewer decides this request, so nobody is to be asked.
+    #[serde(default)]
+    pub auto_review: bool,
 }
 
 /// Shortens the longest texts in `payload` until it takes at most `limit` bytes as JSON, and says

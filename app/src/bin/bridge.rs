@@ -93,7 +93,10 @@ fn run() -> Option<Reply> {
 
     code_alert::shared_server::correct_context(&source, &mut ctx, &payload);
 
-    let wait = wants_reply(&source, &event);
+    ctx.auto_review = code_alert::codex_review::decides(&source, &event, &payload);
+
+    // The agent's reviewer starts only once this helper is done, so it does not wait.
+    let wait = wants_reply(&source, &event) && !ctx.auto_review;
     let envelope = Envelope { v: WIRE_VERSION, source, event, payload, ctx, wait };
 
     // No home folder, no socket: the agent goes on as if the app were not running.
