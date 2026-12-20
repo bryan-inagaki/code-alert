@@ -143,3 +143,29 @@ fn the_event_name_can_come_from_the_command_line() {
         _ => panic!("expected a message"),
     }
 }
+
+#[test]
+fn a_codex_request_its_own_reviewer_decides_is_not_held() {
+    let sock = socket("review");
+    let server = Server::start(&sock, Arc::new(|| {})).unwrap();
+    let file = sock.with_file_name("rollout-test.jsonl");
+    for (reviewer, held) in [("auto_review", false), ("user", true)] {
+        let line = format!(r#"{{"type":"turn_context","payload":{{"turn_id":"t1","approval_policy":"on-request","approvals_reviewer":"{reviewer}"}}}}"#);
+        std::fs::write(&file, line + "\n").unwrap();
+        let payload = format!(
+            r#"{{"hook_event_name":"PermissionRequest","session_id":"s1","turn_id":"t1","transcript_path":"{}","tool_name":"Bash","tool_input":{{"command":"ls"}}}}"#,
+            file.display()
+        );
+        let child = bridge(&sock, &["--source", "codex"], &payload);
+        let (conn, envelope) = match server.rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            Incoming::Message { conn, envelope } => (conn, envelope),
+            _ => panic!("expected a message"),
+        };
+        assert_eq!((envelope.wait, envelope.ctx.auto_review), (held, !held), "{reviewer}");
+        if held {
+            assert!(server.reply(conn, &Reply::default()));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success() && out.stdout.is_empty());
+    }
+}

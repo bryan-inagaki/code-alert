@@ -1,6 +1,6 @@
 # Agents and hooks
 
-**Owns:** which coding agents the app knows, the files it keeps in the home folder, the launcher and the bridge helper that an agent's hooks run, the socket messages between the helper and the app, and how hook entries are added to, checked in and removed from each agent's settings. **Paths:** `app/src/agents.rs`, `app/src/installer.rs`, `app/src/bin/bridge.rs`, `app/src/shared_server.rs`, `app/src/proto.rs`, `app/src/server.rs`, `app/src/paths.rs`, `app/tests/bridge.rs`
+**Owns:** which coding agents the app knows, the files it keeps in the home folder, the launcher and the bridge helper that an agent's hooks run, the socket messages between the helper and the app, and how hook entries are added to, checked in and removed from each agent's settings. **Paths:** `app/src/agents.rs`, `app/src/installer.rs`, `app/src/bin/bridge.rs`, `app/src/shared_server.rs`, `app/src/codex_review.rs`, `app/src/proto.rs`, `app/src/server.rs`, `app/src/paths.rs`, `app/tests/bridge.rs`
 
 How a message becomes a session is owned by the Sessions spec. How a held request is answered, and the reply text each agent gets, is owned by the Approvals spec.
 
@@ -78,7 +78,7 @@ How a message becomes a session is owned by the Sessions spec. How a held reques
   - `ppid`: the process id of the helper's parent.
   - `env`: the environment variables of AG4.7.
 - **AG4.7 Environment variables.** Only these variables are passed along, each only when set and not empty: `TERM_PROGRAM`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `__CFBundleIdentifier`, `TMUX`, `TMUX_PANE`, `KITTY_WINDOW_ID`, `KITTY_LISTEN_ON`, `WEZTERM_PANE`, `GHOSTTY_RESOURCES_DIR`, `WARP_IS_LOCAL_SHELL_SESSION`, `VSCODE_INJECTION`, `CURSOR_TRACE_ID`, `ZED_TERM`, `REX_BLOCK`, `REX_SERVER`, `T3CODE_THREAD_ID`, `SSH_CONNECTION`. They say which terminal, editor, pane or thread the agent runs in, so the app can bring the right one forward. No other variable leaves the agent's process. For a Codex session they can come from the session's window instead (AG4.12).
-- **AG4.8 Waiting.** The helper waits for an answer when the event is `PermissionRequest`, from any source, and when the event is `beforeShellExecution` or `beforeMCPExecution` and the source is `cursor`. For every other event it exits with code 0 as soon as the message is written.
+- **AG4.8 Waiting.** The helper waits for an answer when the event is `PermissionRequest`, from any source, and when the event is `beforeShellExecution` or `beforeMCPExecution` and the source is `cursor`. It does not wait for a request that Codex's own reviewer decides (AG4.13). For every other event it exits with code 0 as soon as the message is written.
 - **AG4.9 Timeouts.** Writing the message is given 2 seconds. Waiting for an answer has no limit in the helper: the agent's own hook timeout is the limit, and when the agent stops the helper the app sees the connection close (AG5.6).
 - **AG4.10 Printing the answer.** When a reply arrives, its `stdout` text is printed followed by a line break, unless it is empty, and the helper exits with the reply's `exit_code`.
 - **AG4.11 Released when not held.** A waiting helper whose message the app does not turn into a request is answered at once, so the agent is not held until its hook timeout. The Sessions and Approvals specs say when that happens and what is sent.
@@ -87,6 +87,10 @@ How a message becomes a session is owned by the Sessions spec. How a held reques
   - The session's window is the one started with the session's id among its arguments. Failing that, it is the one whose folder is the session's, leaving out any started with another session's id. When several are in that folder, it is the one that started at most 15 seconds before the session was made, which the session's id tells.
   - When no window fits, or more than one does, `tty` and `env` are empty. The session then keeps the terminal an earlier event gave it (Sessions SE3.6), or has no tag and no jump.
   - Of the window's variables only those of AG4.7 are kept. Nothing is read about a program of another person, and nothing is started to find any of this out.
+- **AG4.13 Codex's automatic reviewer.** Codex can leave its requests to a reviewer of its own ("Approve for me"). It runs the hook before that reviewer, does not tell the hook about it, and starts it only when the hook has ended. So for a `PermissionRequest` from the source `codex` the helper finds out who decides from the session's file, named by `transcript_path`. When the reviewer does, the helper sets `auto_review` in the context, does not wait, and prints nothing.
+  - The file is read from its end backwards to the `turn_context` line whose `turn_id` is the request's. The reviewer decides when that line has `approvals_reviewer` `auto_review` or `guardian_subagent` and an `approval_policy` of `on-request` or `granular`, and no later `thread_settings_applied` line says otherwise.
+  - Any doubt means the person is asked as usual: no path or turn, a file that is not a plain file named `rollout-….jsonl`, no such line, or none found within 256 MiB or half a second.
+  - Nothing read from the file is sent on. Codex does not say what the reviewer decided. In the rare case where the reviewer hands a request back to the person, Codex shows its own prompt and the panel does not know of it.
 
 ## AG5. The socket protocol
 
@@ -96,7 +100,7 @@ How a message becomes a session is owned by the Sessions spec. How a held reques
   - `source`: the agent id given by `--source`.
   - `event`: the event name in the agent's own spelling.
   - `payload`: the hook message as the agent sent it, with its longest texts cut when it was over 2 MiB (AG4.4).
-  - `ctx`: the context of AG4.6, with fields `cwd`, `tty`, `ppid`, `env` and `cut`, the number of characters cut from the payload. Each is optional and defaults to empty or 0.
+  - `ctx`: the context of AG4.6, with fields `cwd`, `tty`, `ppid`, `env`, `cut`, the number of characters cut from the payload, and `auto_review`, true when the agent's own reviewer decides the request (AG4.13). Each is optional and defaults to empty, 0 or false.
   - `wait`: true when the helper keeps the connection open for an answer. Optional; defaults to false.
 - **AG5.3 Reply.** The reply has `stdout`, the text the helper prints, and `exit_code`, the code the helper exits with. Both are optional and default to empty text and 0.
 - **AG5.4 Connection numbers.** The app numbers every connection it accepts, starting at 1 and going up by 1 for each, whether or not a valid envelope arrives on it. The number identifies one request.

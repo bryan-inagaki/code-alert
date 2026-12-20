@@ -6,6 +6,7 @@
 extern crate self as code_alert;
 
 pub mod agents;
+pub mod codex_review;
 pub mod engine;
 pub mod ffi;
 pub mod installer;
