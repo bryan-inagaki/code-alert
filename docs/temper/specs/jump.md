@@ -18,7 +18,7 @@
 - **JP2.1 Name.** The tag is the short name of the place, shown on the session's row. It is the first of these that applies:
   - `T3 Code`, for a session in T3 Code (JP1.2).
   - `Rex`, for a session in a Rex pane (JP1.3).
-  - By `__CFBundleIdentifier`: `com.apple.Terminal` is `Terminal`, `com.googlecode.iterm2` is `iTerm`, `com.mitchellh.ghostty` is `Ghostty`, `com.cmuxterm.app` is `cmux` (it reports `TERM_PROGRAM` as `ghostty`), `dev.warp.Warp-Stable` is `Warp`, `net.kovidgoyal.kitty` is `kitty`, `com.github.wez.wezterm` is `WezTerm`, `org.alacritty` is `Alacritty`, `com.microsoft.VSCode` is `VS Code`, `dev.zed.Zed` is `Zed`, `co.zeit.hyper` is `Hyper`, any id starting with `com.todesktop.` is `Cursor`, any id starting with `com.jetbrains.` is `JetBrains`.
+  - By `__CFBundleIdentifier`: `com.apple.Terminal` is `Terminal`, `com.googlecode.iterm2` is `iTerm`, `com.mitchellh.ghostty` is `Ghostty`, `com.cmuxterm.app` is `cmux` (it reports `TERM_PROGRAM` as `ghostty`), `dev.warp.Warp-Stable` is `Warp`, `net.kovidgoyal.kitty` is `kitty`, `com.github.wez.wezterm` is `WezTerm`, `org.alacritty` is `Alacritty`, `com.microsoft.VSCode` is `VS Code`, `dev.zed.Zed` is `Zed`, `co.zeit.hyper` is `Hyper`, `com.openai.codex` is `ChatGPT`, any id starting with `com.todesktop.` is `Cursor`, any id starting with `com.jetbrains.` is `JetBrains`.
   - By `TERM_PROGRAM`: `Apple_Terminal` is `Terminal`, `iTerm.app` is `iTerm`, `ghostty` is `Ghostty`, `WarpTerminal` is `Warp`, `vscode` is `VS Code`, `WezTerm` is `WezTerm`, `kitty` is `kitty`, `tmux` is `tmux`, `zed` is `Zed`.
   - Any other `TERM_PROGRAM` that is not empty: its value with `.app` removed from the end.
   - Otherwise there is no tag.
@@ -50,6 +50,7 @@ A session not in T3 Code gets every step below that applies, in this order.
 - **JP4.7 Editors.** An editor is a bundle id equal to `com.microsoft.VSCode` or `dev.zed.Zed`, or starting with `com.todesktop.` or `com.jetbrains.`. For an editor whose folder passes JP7.9 the last step is `open -b BUNDLE FOLDER`, which opens or returns to the window of that folder.
 - **JP4.8 Any other app.** For every other bundle id, and for an editor whose folder is not known or fails JP7.9, the last step is `open -b BUNDLE`, which brings the app forward.
 - **JP4.9 App last.** The `open` step is always the last one, so a pane or tab is chosen before its app comes forward. A session with no bundle id, or one that fails JP7.9, gets no `open` step from it; the bundle id is then worked out from `TERM_PROGRAM` as in JP1.
+- **JP4.10 The ChatGPT app.** When the bundle id is `com.openai.codex` and `CODEX_THREAD_ID` (Agents AG4.14) passes JP7.9, the last step is `open -b com.openai.codex codex://threads/ID`, the app's own link to one chat. Otherwise JP4.8 applies.
 
 ## JP5. Rex
 
@@ -81,5 +82,6 @@ A session not in T3 Code gets every step below that applies, in this order.
   - `KITTY_WINDOW_ID` and `WEZTERM_PANE`: 1 to 12 digits;
   - `KITTY_LISTEN_ON`: at most 256 characters, `unix:` and then a path starting with `/` or a name starting with `@`, with no control character;
   - the iTerm session id: 1 to 64 characters, each an ASCII letter, a digit or `-`;
+  - the Codex thread id: a UUID, 36 characters of hexadecimal digits with `-` after the 8th, 12th, 16th and 20th digit;
   - the terminal device: at most 64 characters, `/dev/` and then ASCII letters and digits;
   - the folder: starts with `/` and has no control character, so it is never read as an option.
