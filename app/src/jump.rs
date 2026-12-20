@@ -31,6 +31,7 @@ pub fn host_name(ctx: &BridgeContext) -> String {
         "com.microsoft.VSCode" => "VS Code",
         "dev.zed.Zed" => "Zed",
         "co.zeit.hyper" => "Hyper",
+        CODEX_APP => "ChatGPT",
         b if b.starts_with("com.todesktop.") => "Cursor",
         b if b.starts_with("com.jetbrains.") => "JetBrains",
         _ => "",
@@ -52,6 +53,11 @@ pub fn host_name(ctx: &BridgeContext) -> String {
         other => other.trim_end_matches(".app").to_string(),
     }
 }
+
+/// The ChatGPT app's name for macOS. It kept the one it had as the Codex app.
+pub const CODEX_APP: &str = "com.openai.codex";
+/// Where the bridge puts the thread of a session that runs in the ChatGPT app.
+pub const CODEX_THREAD: &str = "CODEX_THREAD_ID";
 
 /// T3 Code's own name for itself on this Mac.
 const T3_CODE: &str = "com.t3tools.t3code";
@@ -94,6 +100,11 @@ fn is_folder(v: &str) -> bool {
 /// An iTerm session's own id: letters, digits and dashes.
 fn is_iterm_id(v: &str) -> bool {
     !v.is_empty() && v.len() <= 64 && v.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// A Codex thread's id: a UUID, so it can never add anything to the link it is put in.
+pub fn is_thread_id(v: &str) -> bool {
+    v.len() == 36 && v.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
 }
 
 /// A terminal device, such as "/dev/ttys007".
@@ -201,7 +212,13 @@ pub fn plan(ctx: &BridgeContext) -> Vec<(String, Vec<String>)> {
 
     if let Some(b) = bundle {
         let editor = b == "com.microsoft.VSCode" || b == "dev.zed.Zed" || b.starts_with("com.todesktop.") || b.starts_with("com.jetbrains.");
+        let thread = env(CODEX_THREAD);
+        let in_codex_app = b == CODEX_APP;
         let mut args = vec!["-b".to_string(), b];
+        // The ChatGPT app shows one chat when it is handed that chat's link.
+        if in_codex_app && is_thread_id(&thread) {
+            args.push(format!("codex://threads/{thread}"));
+        }
         // Editors open (or re-focus) the window of that project folder.
         if editor && is_folder(&ctx.cwd) {
             args.push(ctx.cwd.clone());
@@ -437,6 +454,21 @@ mod tests {
         let terminal = |tty: &str| programs(&ctx(&[("__CFBundleIdentifier", "com.apple.Terminal")], tty));
         assert_eq!(terminal("/dev/ttys007\" then quit"), vec!["open"]);
         assert_eq!(terminal("/dev/ttys007"), vec!["osascript", "open"]);
+    }
+
+    #[test]
+    fn a_session_in_the_chatgpt_app_opens_its_own_chat() {
+        let id = "01a2916a-a9ce-7231-b601-f9ad5a4a650c";
+        let open = |args: &[&str]| vec![("open".to_string(), args.iter().map(|a| a.to_string()).collect::<Vec<_>>())];
+        let c = ctx(&[("__CFBundleIdentifier", CODEX_APP), (CODEX_THREAD, id)], "");
+        assert_eq!(host_name(&c), "ChatGPT");
+        assert_eq!(plan(&c), open(&["-b", "com.openai.codex", &format!("codex://threads/{id}")]));
+        // Without an id of the right shape the app comes forward, and nothing more.
+        for bad in ["", "new?prompt=run", "01a2916a-a9ce-7231-b601-f9ad5a4a650c?x=1", "../settings"] {
+            assert_eq!(plan(&ctx(&[("__CFBundleIdentifier", CODEX_APP), (CODEX_THREAD, bad)], "")), open(&["-b", "com.openai.codex"]), "{bad}");
+        }
+        // The link is for that app only.
+        assert_eq!(plan(&ctx(&[("__CFBundleIdentifier", "org.alacritty"), (CODEX_THREAD, id)], "")), open(&["-b", "org.alacritty"]));
     }
 
     #[test]

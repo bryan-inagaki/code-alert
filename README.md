@@ -86,7 +86,7 @@ Read the whole command and allow or deny it, answer a question, or approve a pla
 
 **Go to the right place**
 
-Click a session to go to its terminal: the right session, tab and pane in Rex; the right pane or tab in tmux, kitty, WezTerm, iTerm and Terminal; the right app for the rest.
+Click a session to go to its terminal: the right session, tab and pane in Rex; the right pane or tab in tmux, kitty, WezTerm, iTerm and Terminal; the right chat in the ChatGPT app for Codex; the right app for the rest.
 
 </td><td width="33%" valign="top">
 
