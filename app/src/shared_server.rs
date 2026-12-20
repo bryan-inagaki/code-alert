@@ -5,7 +5,11 @@
 //! started, which may be another terminal, or a pane long gone. So for a hook run by a shared server
 //! the bridge looks for the Codex window the session is in, and reports that window's terminal.
 //! When it cannot tell which window that is, it reports none: no name is better than a wrong one.
+//!
+//! The ChatGPT app runs Codex too, with a server of its own that is not told which app it belongs
+//! to. So a hook with that app among its parents reports the app, and the thread to open in it.
 
+use crate::jump::{is_thread_id, CODEX_APP, CODEX_THREAD};
 use crate::proto::{BridgeContext, ENV_KEYS};
 use serde_json::Value;
 use std::path::Path;
@@ -32,22 +36,30 @@ const OPENING: u64 = 15_000;
 const NO_WINDOW: &[&str] = &["app-server", "exec", "e", "exec-server", "mcp", "mcp-server", "remote-control", "review"];
 
 /// Whether this is a Codex server that several windows share. One that an editor runs for itself has
-/// no `--listen`, and its environment does say where its sessions are.
+/// no `--listen`, or listens only to the program that started it (`stdio://`), and its environment
+/// does say where its sessions are.
 fn is_shared_server(p: &Program) -> bool {
-    p.args.iter().any(|a| a == "app-server") && p.args.iter().any(|a| a == "--listen" || a.starts_with("--listen="))
+    let place = p.args.iter().enumerate().find_map(|(i, a)| match a.strip_prefix("--listen") {
+        Some("") => Some(p.args.get(i + 1).map(String::as_str).unwrap_or("")),
+        Some(rest) => rest.strip_prefix('='),
+        None => None,
+    });
+    p.args.iter().any(|a| a == "app-server") && place.is_some_and(|v| !v.starts_with("stdio"))
+}
+
+/// Whether this is the ChatGPT app, or the Codex app as it was called before. Both have the same
+/// name for macOS (`CODEX_APP`).
+fn is_codex_app(p: &Program) -> bool {
+    p.args.first().is_some_and(|a| a.ends_with("/ChatGPT.app/Contents/MacOS/ChatGPT") || a.ends_with("/Codex.app/Contents/MacOS/Codex"))
 }
 
 fn is_window(p: &Program) -> bool {
     !p.tty.is_empty() && !p.args.iter().skip(1).any(|a| NO_WINDOW.contains(&a.as_str()))
 }
 
-fn is_session_id(v: &str) -> bool {
-    v.len() == 36 && v.bytes().enumerate().all(|(i, b)| if matches!(i, 8 | 13 | 18 | 23) { b == b'-' } else { b.is_ascii_hexdigit() })
-}
-
 /// When a session was made, in milliseconds since 1970: its id starts with the time (UUID version 7).
 fn made_at(session: &str) -> Option<u64> {
-    if !is_session_id(session) || session.as_bytes()[14] != b'7' {
+    if !is_thread_id(session) || session.as_bytes()[14] != b'7' {
         return None;
     }
     u64::from_str_radix(&session[..13].replace('-', ""), 16).ok()
@@ -67,7 +79,7 @@ fn window_of<'a>(programs: &'a [Program], session: &str, cwd: &str) -> Option<&'
     // Otherwise one in the session's folder that was not told to open another.
     let here: Vec<&Program> = windows
         .into_iter()
-        .filter(|p| !cwd.is_empty() && p.cwd == cwd && !p.args.iter().any(|a| is_session_id(a)))
+        .filter(|p| !cwd.is_empty() && p.cwd == cwd && !p.args.iter().any(|a| is_thread_id(a)))
         .collect();
     if here.len() < 2 {
         return only(&here);
@@ -77,14 +89,25 @@ fn window_of<'a>(programs: &'a [Program], session: &str, cwd: &str) -> Option<&'
     only(&here.into_iter().filter(|p| p.started <= made && made - p.started <= OPENING).collect::<Vec<_>>())
 }
 
-/// Puts the session's own terminal in `ctx` when a shared server runs this hook. `hook_parent` is the
+/// Puts the session's own terminal in `ctx` when a shared server runs this hook, or the ChatGPT app
+/// when that does. `hook_parent` is the
 /// bridge's parent; `look` reads one program and `all` every Codex program of this person.
 fn correct(ctx: &mut BridgeContext, payload: &Value, hook_parent: u32, look: impl Fn(u32) -> Option<Program>, all: impl Fn() -> Vec<Program>) {
     // Between the server and the bridge there can be a shell or two.
     let mut pid = hook_parent;
     let mut shared = false;
-    for _ in 0..6 {
+    for _ in 0..8 {
         let Some(p) = look(pid).filter(|_| pid > 1) else { break };
+        if is_codex_app(&p) {
+            // The app may itself have been started from a terminal; that is not where the session is.
+            ctx.env.clear();
+            ctx.tty.clear();
+            ctx.env.insert("__CFBundleIdentifier".into(), CODEX_APP.into());
+            if let Some(id) = payload.get("session_id").and_then(Value::as_str).filter(|id| is_thread_id(id)) {
+                ctx.env.insert(CODEX_THREAD.into(), id.into());
+            }
+            return;
+        }
         if is_shared_server(&p) {
             shared = true;
             break;
@@ -245,6 +268,39 @@ mod tests {
 
     fn server() -> Program {
         program(50, 1, &["/x/bin/codex", "app-server", "--listen", "unix://", "--managed-daemon"])
+    }
+
+    #[test]
+    fn a_session_in_the_chatgpt_app_reports_the_app_and_its_thread() {
+        let app = |path: &str| program(40, 1, &[path]);
+        let chain = |path: &str| {
+            let own = program(50, 45, &["/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex", "app-server"]);
+            [program(60, 50, &["/bin/zsh", "-lc", "hook"]), own, program(45, 40, &["/x/Codex (Aperitif)", "--type=utility"]), app(path)]
+        };
+        for path in ["/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", "/Users/sam/Applications/Codex.app/Contents/MacOS/Codex"] {
+            let c = reported(&chain(path), &[], SESSION);
+            assert_eq!(c.tty, "");
+            let env: Vec<_> = c.env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            assert_eq!(env, [("CODEX_THREAD_ID", SESSION), ("__CFBundleIdentifier", "com.openai.codex")]);
+            // An id of another shape is left out, and the app is still known.
+            let c = reported(&chain(path), &[], "../new?prompt=x");
+            assert_eq!(c.env.keys().collect::<Vec<_>>(), ["__CFBundleIdentifier"]);
+        }
+        // Any other app keeps what the hook found in its own environment.
+        assert_eq!(term(&reported(&chain("/Applications/Other.app/Contents/MacOS/Other"), &[], SESSION)), "ghostty");
+    }
+
+    #[test]
+    fn a_server_that_listens_only_to_its_parent_is_not_shared() {
+        for (args, shared) in [
+            (vec!["codex", "app-server", "--listen", "unix://"], true),
+            (vec!["codex", "app-server", "--listen=ws://127.0.0.1:1"], true),
+            (vec!["codex", "app-server", "--listen", "stdio://"], false),
+            (vec!["codex", "app-server", "--listen=stdio://"], false),
+            (vec!["codex", "app-server"], false),
+        ] {
+            assert_eq!(is_shared_server(&program(50, 1, &args)), shared, "{args:?}");
+        }
     }
 
     /// What is reported for a hook whose own environment says Ghostty.
