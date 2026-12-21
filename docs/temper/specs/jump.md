@@ -35,7 +35,7 @@
 - **JP3.3 Closes the panel.** A jump closes the panel and counts as the person having dismissed it. The one exception is a jump to the setup tour's session, which leaves the panel open (Panel PN14.11).
 - **JP3.4 Nothing known.** When JP4 to JP6 give no steps, the jump runs nothing. A session with no bundle id, no multiplexer pane and no T3 Code mark has no steps. JP3.2 and JP3.3 still apply.
 - **JP3.5 Only for a real session in a running app.** Nothing is run when the app was started to make a picture. Nothing is run for a sample session (see "Approvals") either: the place it carries is made up. A jump to one still does everything in JP3.2.
-- **JP3.6 Does not hold up the panel.** Every step runs as a separate program with no input, and its output is thrown away. A step that fails, or whose program is not installed, is skipped without a message and the remaining steps still run. Steps other than Rex's (JP5) are started in the order given without waiting for the one before to end.
+- **JP3.6 Does not hold up the panel.** Every step runs as a separate program with no input, and its output is thrown away. A step that fails, or whose program is not installed, is skipped without a message and the remaining steps still run. Steps other than Rex's (JP5) are started in the order given without waiting for the one before to end. The one exception is JP5.6: whether Rex's `session.select` worked, or was refused because Rex's Remote Control is off, is told to the engine, which may show a note about it (Panel PN17). Nothing a step prints is ever shown or saved.
 
 ## JP4. Steps for each place
 
@@ -59,6 +59,10 @@ A session not in T3 Code gets every step below that applies, in this order.
 - **JP5.3 Find its session and tab.** `rex block inspect BLOCK --json` is read for `session_id` and `block.window_id`. Rex calls a tab a window. Both must pass the check of JP7.2, as a `session` id and a `window` id. When the command fails, its output is not JSON, or either id is missing or fails the check, JP5.4 is skipped.
 - **JP5.4 Ask each Rex app on this Mac.** `rex client ls --json` lists what is connected to the Rex server. For every entry of `clients` whose `info.kind` is `app`, whose `info.platform` is `macos`, whose `principal.transport` is `unix` and whose `client_id` passes the check of JP7.2 as a `client` id, this runs: `rex -C CLIENT do session.select session_id=SESSION window_id=WINDOW`. Other entries, such as the command line tool or an app on another device, are not asked.
 - **JP5.5 Then bring Rex forward.** The Rex steps run one after another, each waiting for the one before, away from the panel's own work. When they have ended the remaining steps of JP4 run, ending with `open -b` (`com.superlogical.rex` when the pane reported `TERM_PROGRAM` as `rex` and no other bundle id).
+- **JP5.6 What the engine is told.** A Rex app takes `session.select` only when its own setting Remote Control (Settings, General) is on; with it off the command fails and prints a message that names Remote Control. So for each `session.select` of JP5.4 the jump keeps whether it ended with status 0, and reads at most the first 4096 bytes of what it printed as an error. When the Rex steps have ended, the engine is told one of:
+  - `worked`, when at least one `session.select` ended with status 0;
+  - `refused`, when none did and at least one printed an error containing the text `Remote Control`.
+  Otherwise it is told nothing: no `session.select` ran (no Rex app was found, or JP5.3 failed), or each failed for another reason, such as the time limit (JP7.7). The error text is used for nothing but this test. It is not shown, logged or saved, and nothing else in it is read. The engine acts on what it is told as Panel PN17 says, whenever it arrives, even after the panel has closed.
 
 ## JP6. T3 Code
 

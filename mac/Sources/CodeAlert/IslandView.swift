@@ -172,6 +172,8 @@ struct OpenPanel: View {
     @State private var footerHeight: CGFloat = 0
     /// The update notice's height with its margins, while it shows (MA18.1).
     @State private var noticeHeight: CGFloat = 0
+    /// The Rex note's height with its margins, while it shows (MA22.1).
+    @State private var rexNoteHeight: CGFloat = 0
     /// The bottom row of a page about a new feature, while it shows (MA21.2).
     @State private var newsFooterHeight: CGFloat = 0
 
@@ -234,6 +236,15 @@ struct OpenPanel: View {
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newsFooterHeight = $0; report(step: step != nil) }
                     .onDisappear { newsFooterHeight = 0; report(step: step != nil) }
             }
+            // Under the list and always in view, just above any update notice (MA22.1).
+            if s.rex_note {
+                RexNote(model: model)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, s.update?.card == true ? 8 : 12)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rexNoteHeight = $0; report(step: step != nil) }
+                    .onDisappear { rexNoteHeight = 0; report(step: step != nil) }
+            }
             // Under the list and always in view: the list scrolls above it (MA18.1).
             if let update = s.update, update.card {
                 UpdateNotice(model: model, update: update)
@@ -248,10 +259,11 @@ struct OpenPanel: View {
     }
 
     /// The height the list wants: its contents, with a step showing the step's title and bottom row,
-    /// and the update notice with its margins.
+    /// and the update notice and the Rex note with their margins.
     private func report(step: Bool) {
         let notice = model.snap.update?.card == true ? noticeHeight : 0
-        model.contentHeight = listHeight + (step ? titleHeight + footerHeight : 0) + (model.snap.news == nil ? 0 : newsFooterHeight) + notice
+        let rexNote = model.snap.rex_note ? rexNoteHeight : 0
+        model.contentHeight = listHeight + (step ? titleHeight + footerHeight : 0) + (model.snap.news == nil ? 0 : newsFooterHeight) + notice + rexNote
     }
 }
 
@@ -397,6 +409,39 @@ struct UpdateNotice: View {
         .padding(.vertical, 8)
         .background(RoundedRectangle(cornerRadius: 11).fill(Ink.card))
         .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Ink.work.opacity(0.35), lineWidth: 1))
+    }
+}
+
+/// Rex would not show a session because its Remote Control is off (Shell MA22.2): what to turn on,
+/// and where. It belongs to no session. Its one button is drawn like the panel's others and takes
+/// no keyboard.
+struct RexNote: View {
+    @ObservedObject var model: AppModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(Ink.need)
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Turn on Remote Control in Rex")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Ink.text)
+                Text("Rex → Settings → General")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Ink.dim)
+            }
+            .lineLimit(1)
+            Spacer(minLength: 8)
+            Button("Hide") { model.send("rex_note_hide") }
+                .buttonStyle(QuietButtonStyle())
+                .help("Hide this until Rex refuses a jump again")
+        }
+        .padding(.leading, 12)
+        .padding(.trailing, 9)
+        .padding(.vertical, 8)
+        .background(RoundedRectangle(cornerRadius: 11).fill(Ink.card))
+        .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(Ink.need.opacity(0.35), lineWidth: 1))
     }
 }
 

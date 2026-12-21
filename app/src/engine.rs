@@ -23,6 +23,7 @@ use crate::{jump, paths, update};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -336,6 +337,8 @@ pub enum Act {
     },
     /// "Cancel" while a version is being installed (Settings ST8.13).
     UpdateCancel,
+    /// "Hide" on the Rex note (Panel PN17.2).
+    RexNoteHide,
     /// What the feed offers, for the install `id` (Settings ST8.11): the version it shows
     /// (`sparkle:shortVersionString`), the version Sparkle compares (`sparkle:version`) as `build`,
     /// and the archive's address.
@@ -735,6 +738,8 @@ pub struct Snapshot {
     pub cancel_update: bool,
     /// Install the fetched version and start it in place of this copy (Settings ST8.12).
     pub relaunch_update: bool,
+    /// Show the Rex note at the bottom of the open panel (PN17.3, Shell MA22).
+    pub rex_note: bool,
     pub settings: Settings,
     pub agents: AgentsView,
 }
@@ -853,6 +858,11 @@ pub struct Engine {
     was_aside: bool,
     /// When setup last stopped being aside while it ran: its step has just taken a card's place (PN14.13).
     aside_ended: Option<Instant>,
+    /// A jump to Rex was refused because Rex's Remote Control is off (PN17). Kept in memory only.
+    rex_note: bool,
+    /// What jumps to Rex tell the engine (Jump JP5.6), from their own threads, and where it arrives.
+    rex_tell: Sender<jump::RexOutcome>,
+    rex_told: Receiver<jump::RexOutcome>,
 }
 
 fn remaining(until: Instant, now: Instant) -> Duration {
@@ -962,6 +972,7 @@ impl Engine {
 
     /// An engine around the given sessions. When not `live` it reads and writes nothing and plays nothing.
     pub fn with(live: bool, home: PathBuf, settings: Settings, store: Store, server: Option<Server>, now: Instant) -> Self {
+        let (rex_tell, rex_told) = mpsc::channel();
         Self {
             live,
             home,
@@ -1019,6 +1030,9 @@ impl Engine {
             tour_asked: 0,
             was_aside: false,
             aside_ended: None,
+            rex_note: false,
+            rex_tell,
+            rex_told,
         }
     }
 
@@ -1567,7 +1581,10 @@ impl Engine {
     fn jump(&mut self, ses: &SesId, now: Instant) {
         if let Some(ctx) = self.seen_and_place(ses) {
             if self.live {
-                jump::jump(&ctx);
+                let tell = self.rex_tell.clone();
+                jump::jump(&ctx, move |outcome| {
+                    let _ = tell.send(outcome);
+                });
             }
         }
         // Going to the tour's own session leaves the panel open (PN14.11, JP3.3).
@@ -1754,6 +1771,7 @@ impl Engine {
                     self.save_settings();
                 }
             }
+            Act::RexNoteHide => self.rex_note = false,
             Act::CheckUpdateNow => {
                 // Only a copy a person started looks; a press while checking does nothing.
                 if !(self.live && self.looks_for_updates) || matches!(self.update_check, Some(LookState::Checking(_))) || self.installing() {
@@ -2023,6 +2041,18 @@ impl Engine {
         })
     }
 
+    /// Takes in what jumps to Rex have told since the last call, whenever they arrived (PN17.1, PN17.2).
+    fn take_rex_word(&mut self) {
+        while let Ok(outcome) = self.rex_told.try_recv() {
+            self.rex_note = rex_note_after(outcome);
+        }
+    }
+
+    /// Whether the Rex note is in the snapshot: set, and nothing else in the panel's way (PN17.3).
+    fn rex_note_shown(&self) -> bool {
+        self.rex_note && !self.setup_running() && self.news.is_none() && !self.choosing_moment() && !self.any_waiting()
+    }
+
     fn has_content(&self) -> bool {
         !self.store.sessions.is_empty() || self.setup_running() || self.news.is_some()
     }
@@ -2107,6 +2137,7 @@ impl Engine {
         let was_open = self.open;
         let had_sound = self.new_sound.is_some();
         self.pump(now);
+        self.take_rex_word();
         self.watch_calm(now);
         self.watch_aside(now);
         // The tour's time up to now counted as things stood before this call.
@@ -2690,10 +2721,17 @@ impl Engine {
             download_update: std::mem::take(&mut self.word_download),
             cancel_update: std::mem::take(&mut self.word_cancel),
             relaunch_update: std::mem::take(&mut self.word_relaunch),
+            rex_note: self.rex_note_shown(),
             settings: self.settings.clone(),
             agents: self.agents_view(),
         }
     }
+}
+
+/// The Rex note after a jump told the engine `outcome` (PN17.1, PN17.2): set by a refusal, cleared
+/// when a jump worked. A jump that tells nothing does not get here, so the note stays as it was.
+fn rex_note_after(outcome: jump::RexOutcome) -> bool {
+    outcome == jump::RexOutcome::Refused
 }
 
 /// Which sessions get a mark of their own in the pill and which share one, as places in the list.
@@ -5453,5 +5491,203 @@ mod update_tests {
                 assert_eq!((note(&snap).state, note(&snap).part), (state, part), "{name}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod rex_note_tests {
+    use super::*;
+    use crate::jump::RexOutcome::{Refused, Worked};
+    use crate::proto::Envelope;
+    use serde_json::json;
+
+    fn home(tag: &str) -> PathBuf {
+        let home = std::env::temp_dir().join(format!("code-alert-rex-{tag}-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        Settings { onboarded: true, news_seen: whats_new::seen(), ..Default::default() }.save(&paths::settings_path(&home));
+        home
+    }
+
+    /// A live engine a person started, over a home of its own, that will not look for a version.
+    fn live(tag: &str, now: Instant) -> Engine {
+        let h = home(tag);
+        let settings = Settings::load(&paths::settings_path(&h));
+        let mut e = Engine::with(true, h, settings, Store::default(), None, now);
+        e.refresh_statuses(now);
+        e.greet(now);
+        // Greeting opens the panel once; these start from a closed one.
+        if e.update(Input::default(), now).open {
+            assert!(!act(&mut e, Act::Toggle, now).open);
+        }
+        e
+    }
+
+    fn act(e: &mut Engine, a: Act, now: Instant) -> Snapshot {
+        e.update(Input { actions: vec![a], ..Default::default() }, now)
+    }
+
+    /// What a jump's thread tells the engine, as it would from there.
+    fn tell(e: &Engine, outcome: jump::RexOutcome) {
+        e.rex_tell.send(outcome).unwrap();
+    }
+
+    fn session(store: &mut Store, session: &str, now: Instant) {
+        let payload = json!({"session_id": session, "prompt": "go"});
+        let env = Envelope { v: 1, source: "claude".into(), event: "UserPromptSubmit".into(), payload, ctx: Default::default(), wait: false };
+        store.apply(&env, 0, &Settings::default(), now);
+    }
+
+    fn approval(store: &mut Store, session: &str, now: Instant) {
+        let payload = json!({"session_id": session, "tool_name": "Bash", "tool_input": {"command": "ls"}});
+        let env = Envelope { v: 1, source: "claude".into(), event: "PermissionRequest".into(), payload, ctx: Default::default(), wait: true };
+        store.apply(&env, 7, &Settings::default(), now);
+    }
+
+    #[test]
+    fn a_refusal_sets_the_note_a_jump_that_worked_or_hide_clears_it() {
+        let now = Instant::now();
+        let mut e = live("set", now);
+        assert!(!e.update(Input::default(), now).rex_note);
+        tell(&e, Refused);
+        assert!(e.update(Input::default(), now).rex_note);
+        // Nothing told: it stays as it was.
+        assert!(e.update(Input::default(), now).rex_note);
+        tell(&e, Worked);
+        assert!(!e.update(Input::default(), now).rex_note);
+        assert!(!e.update(Input::default(), now).rex_note);
+        tell(&e, Refused);
+        assert!(e.update(Input::default(), now).rex_note);
+        assert!(!act(&mut e, Act::RexNoteHide, now).rex_note);
+        assert!(!e.update(Input::default(), now).rex_note);
+        // A refusal after "Hide" sets it again.
+        tell(&e, Refused);
+        assert!(e.update(Input::default(), now).rex_note);
+        // Words that arrive together count in the order they came.
+        tell(&e, Worked);
+        tell(&e, Refused);
+        assert!(e.update(Input::default(), now).rex_note);
+        tell(&e, Refused);
+        tell(&e, Worked);
+        assert!(!e.update(Input::default(), now).rex_note);
+    }
+
+    #[test]
+    fn the_hide_action_is_read_from_the_front_end() {
+        let a: Act = serde_json::from_str(r#"{"t":"rex_note_hide"}"#).unwrap();
+        assert!(matches!(a, Act::RexNoteHide));
+        let now = Instant::now();
+        let mut e = live("json", now);
+        tell(&e, Refused);
+        let snap = e.update(Input::default(), now);
+        assert_eq!(serde_json::to_value(&snap).unwrap()["rex_note"], json!(true), "only that the note is set");
+    }
+
+    #[test]
+    fn the_note_is_quiet() {
+        let now = Instant::now();
+        let mut e = live("quiet", now);
+        session(&mut e.store, "s1", now);
+        let before = e.update(Input::default(), now);
+        tell(&e, Refused);
+        let snap = e.update(Input::default(), now);
+        assert!(snap.rex_note);
+        assert!(snap.sounds.is_empty(), "no sound");
+        assert!(!snap.open, "the panel does not open");
+        assert_eq!(snap.pill, before.pill, "nothing on the closed pill");
+        // With no session, the note alone is nothing to open for.
+        let mut e = live("quiet-empty", now);
+        tell(&e, Refused);
+        let snap = e.update(Input::default(), now);
+        assert!(snap.rex_note);
+        assert!(!snap.has_content);
+        assert!(!snap.open);
+    }
+
+    #[test]
+    fn word_that_comes_after_the_panel_closed_is_kept_for_the_next_open() {
+        let now = Instant::now();
+        let mut e = live("closed", now);
+        session(&mut e.store, "s1", now);
+        assert!(act(&mut e, Act::Toggle, now).open);
+        assert!(!act(&mut e, Act::Toggle, now).open);
+        tell(&e, Refused);
+        let later = now + Duration::from_secs(5);
+        assert!(!e.update(Input::default(), later).open);
+        let snap = act(&mut e, Act::Toggle, later);
+        assert!(snap.open && snap.rex_note);
+    }
+
+    #[test]
+    fn the_note_gives_way_and_comes_back() {
+        let now = Instant::now();
+        // A request waiting on a card.
+        let mut e = live("waiting", now);
+        tell(&e, Refused);
+        approval(&mut e.store, "s1", now);
+        assert!(!e.update(Input::default(), now).rex_note);
+        let key = e.store.sessions[0].key.clone();
+        assert!(act(&mut e, Act::Remove { ses: SesId { key, sample: false } }, now).rex_note, "back once nothing waits");
+        // Setup running.
+        let mut e = live("setup", now);
+        tell(&e, Refused);
+        act(&mut e, Act::SetupAgain, now);
+        assert!(e.setup_running());
+        assert!(!e.update(Input::default(), now).rex_note);
+        assert!(act(&mut e, Act::SetupSkip, now).rex_note, "back once setup ends");
+        // What is new in the panel.
+        let mut e = live("news", now);
+        tell(&e, Refused);
+        let snap = act(&mut e, Act::NewsAgain, now);
+        assert!(snap.news.is_some());
+        assert!(!snap.rex_note);
+        let snap = act(&mut e, Act::NewsSkip, now);
+        assert!(snap.news.is_none());
+        assert!(snap.rex_note, "back once the pages are done");
+        // The moments shown for a sound dragged over the open panel.
+        let mut e = live("moments", now);
+        tell(&e, Refused);
+        assert!(act(&mut e, Act::Toggle, now).open);
+        act(&mut e, Act::DragSound { place: "pill".into(), name: "bell.wav".into(), count: 1 }, now);
+        assert!(e.choosing_moment());
+        assert!(!e.update(Input::default(), now).rex_note);
+        act(&mut e, Act::DragSound { place: String::new(), name: String::new(), count: 0 }, now);
+        let snap = e.update(Input::default(), now + Duration::from_secs(60));
+        assert!(!e.choosing_moment());
+        assert!(snap.rex_note, "back once the moments are gone");
+    }
+
+    #[test]
+    fn a_jump_that_runs_nothing_tells_nothing() {
+        let now = Instant::now();
+        let rex_ctx = || {
+            let mut ctx = crate::proto::BridgeContext::default();
+            ctx.env.insert("REX_BLOCK".into(), "block:01a2".into());
+            ctx.env.insert("TERM_PROGRAM".into(), "rex".into());
+            ctx
+        };
+        // A sample session, in a live engine.
+        let mut e = live("sample", now);
+        e.store.show_samples(demo_store(now));
+        // Their requests would hide the note; only the jump is looked at here.
+        e.store.sessions.iter_mut().for_each(|s| s.pending = None);
+        let s = e.store.sessions.iter_mut().find(|s| s.sample).unwrap();
+        s.ctx = rex_ctx();
+        let ses = SesId { key: s.key.clone(), sample: true };
+        tell(&e, Refused);
+        assert!(e.update(Input::default(), now).rex_note);
+        act(&mut e, Act::Jump { ses }, now);
+        assert!(e.rex_told.try_recv().is_err(), "nothing told");
+        assert!(e.update(Input::default(), now).rex_note, "neither cleared");
+        // An engine that is not live runs nothing for a real session.
+        let mut store = Store::default();
+        session(&mut store, "s1", now);
+        store.sessions[0].ctx = rex_ctx();
+        let key = store.sessions[0].key.clone();
+        let settings = Settings { onboarded: true, news_seen: whats_new::seen(), ..Default::default() };
+        let mut e = Engine::with(false, PathBuf::from("/nonexistent-code-alert-home"), settings, store, None, now);
+        act(&mut e, Act::Jump { ses: SesId { key, sample: false } }, now);
+        assert!(e.rex_told.try_recv().is_err(), "nothing told");
+        assert!(!e.update(Input::default(), now).rex_note, "nor set");
     }
 }

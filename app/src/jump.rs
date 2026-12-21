@@ -6,6 +6,7 @@
 //! bringing the app itself forward.
 
 use code_alert::proto::BridgeContext;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -246,10 +247,10 @@ fn rex_program() -> Option<PathBuf> {
     on_path.chain(installed).find(|p| p.is_file())
 }
 
-/// Runs rex and gives back what it printed, or nothing if it failed or took too long.
-fn rex_output(program: &Path, server: Option<&str>, args: &[&str]) -> Option<String> {
+/// A rex run with the given arguments, its time limit and nothing to read from.
+fn rex_command(program: &Path, server: Option<&str>, args: &[&str]) -> Command {
     let mut command = Command::new(program);
-    command.args(["--timeout", "3s", "--autostart=false"]).args(args).stdin(Stdio::null()).stderr(Stdio::null());
+    command.args(["--timeout", "3s", "--autostart=false"]).args(args).stdin(Stdio::null());
     // Not from a pane of its own: it must not act on the pane the app happened to be started in.
     for key in ["REX_BLOCK", "REX_SESSION", "REX_CLIENT", "REX_SERVER"] {
         command.env_remove(key);
@@ -257,8 +258,72 @@ fn rex_output(program: &Path, server: Option<&str>, args: &[&str]) -> Option<Str
     if let Some(server) = server {
         command.env("REX_SERVER", server);
     }
-    let out = command.output().ok()?;
+    command
+}
+
+/// Runs rex and gives back what it printed, or nothing if it failed or took too long.
+fn rex_output(program: &Path, server: Option<&str>, args: &[&str]) -> Option<String> {
+    let out = rex_command(program, server, args).stderr(Stdio::null()).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// What a jump to a Rex pane tells the engine (JP5.6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RexOutcome {
+    /// A Rex app took `session.select`.
+    Worked,
+    /// None did, and Rex said its Remote Control is off.
+    Refused,
+}
+
+/// How much of what a `session.select` printed as an error is looked at (JP5.6).
+const ERROR_LOOKED_AT: usize = 4096;
+
+/// What one `session.select` came to. Only these two answers are kept: never the error's text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selected {
+    /// It ended with status 0.
+    worked: bool,
+    /// The start of its error output names Remote Control.
+    names_remote_control: bool,
+}
+
+/// Whether the first `ERROR_LOOKED_AT` bytes of an error output contain `Remote Control`.
+fn names_remote_control(error: &[u8]) -> bool {
+    const WORDS: &[u8] = b"Remote Control";
+    error[..error.len().min(ERROR_LOOKED_AT)].windows(WORDS.len()).any(|w| w == WORDS)
+}
+
+/// Keeps the first `ERROR_LOOKED_AT` bytes of an error output and throws the rest away unread,
+/// reading on to its end so the program printing it never stalls on a full pipe.
+fn error_start(mut error: impl Read) -> Vec<u8> {
+    let mut start = Vec::with_capacity(ERROR_LOOKED_AT);
+    let _ = (&mut error).take(ERROR_LOOKED_AT as u64).read_to_end(&mut start);
+    let _ = io::copy(&mut error, &mut io::sink());
+    start
+}
+
+/// Runs one `session.select`. Its output is never read, so it goes nowhere; of its error only the
+/// start is kept (JP5.6). A run that could not start counts as failed for another reason.
+fn selected(command: &mut Command) -> Selected {
+    const FAILED: Selected = Selected { worked: false, names_remote_control: false };
+    let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn() else { return FAILED };
+    let start = child.stderr.take().map(error_start).unwrap_or_default();
+    match child.wait() {
+        Ok(status) => Selected { worked: status.success(), names_remote_control: names_remote_control(&start) },
+        Err(_) => FAILED,
+    }
+}
+
+/// What the engine is told after the `session.select`s of a jump, if anything (JP5.6).
+fn rex_outcome(selects: &[Selected]) -> Option<RexOutcome> {
+    if selects.iter().any(|s| s.worked) {
+        Some(RexOutcome::Worked)
+    } else if selects.iter().any(|s| s.names_remote_control) {
+        Some(RexOutcome::Refused)
+    } else {
+        None
+    }
 }
 
 /// The Rex apps on this Mac that could show a session, as client ids.
@@ -282,19 +347,24 @@ fn rex_place(inspected: &str) -> Option<(String, String)> {
 }
 
 /// Goes to a pane in Rex: the pane is made the focused one in its tab, then the Rex app is asked
-/// to show that session and tab. Bringing Rex itself forward is the caller's last step.
-fn rex_jump(block: &str, server: Option<&str>) {
-    let Some(program) = rex_program() else { return };
+/// to show that session and tab. Bringing Rex itself forward is the caller's last step. Gives back
+/// what the engine is to be told (JP5.6).
+fn rex_jump(block: &str, server: Option<&str>) -> Option<RexOutcome> {
+    let program = rex_program()?;
     let _ = rex_output(&program, server, &["focus", block]);
-    let Some((session, window)) = rex_output(&program, server, &["block", "inspect", block, "--json"]).and_then(|o| rex_place(&o)) else { return };
+    let (session, window) = rex_output(&program, server, &["block", "inspect", block, "--json"]).and_then(|o| rex_place(&o))?;
     let clients = rex_output(&program, server, &["client", "ls", "--json"]).unwrap_or_default();
-    for client in rex_apps(&clients) {
-        let _ = rex_output(&program, server, &["-C", &client, "do", "session.select", &format!("session_id={session}"), &format!("window_id={window}")]);
-    }
+    let selects: Vec<Selected> = rex_apps(&clients)
+        .iter()
+        .map(|client| selected(&mut rex_command(&program, server, &["-C", client, "do", "session.select", &format!("session_id={session}"), &format!("window_id={window}")])))
+        .collect();
+    rex_outcome(&selects)
 }
 
 /// Brings the session's terminal or editor forward. Returns false when nothing is known about where it runs.
-pub fn jump(ctx: &BridgeContext) -> bool {
+/// `tell` is called, from another thread, when a jump to a Rex pane has something to tell the engine
+/// (JP5.6); otherwise it is never called.
+pub fn jump(ctx: &BridgeContext, tell: impl FnOnce(RexOutcome) + Send + 'static) -> bool {
     let steps = plan(ctx);
     if steps.is_empty() {
         return false;
@@ -311,8 +381,11 @@ pub fn jump(ctx: &BridgeContext) -> bool {
         let server = ctx.env.get("REX_SERVER").filter(|s| s.starts_with("unix://")).cloned();
         // Rex is asked a few things in turn, which takes a moment, so not on the caller's time.
         std::thread::spawn(move || {
-            rex_jump(&block, server.as_deref());
+            let told = rex_jump(&block, server.as_deref());
             run(steps.into_iter().filter(|(program, _)| program != "rex").collect());
+            if let Some(outcome) = told {
+                tell(outcome);
+            }
         });
     } else {
         run(steps.into_iter().filter(|(program, _)| program != "rex").collect());
@@ -474,5 +547,70 @@ mod tests {
     #[test]
     fn nothing_known_means_no_jump() {
         assert!(plan(&BridgeContext::default()).is_empty());
+    }
+
+    const WORKED: Selected = Selected { worked: true, names_remote_control: false };
+    const REFUSED: Selected = Selected { worked: false, names_remote_control: true };
+    const FAILED: Selected = Selected { worked: false, names_remote_control: false };
+
+    #[test]
+    fn what_the_engine_is_told_after_the_rex_apps_were_asked() {
+        assert_eq!(rex_outcome(&[WORKED]), Some(RexOutcome::Worked));
+        // One app that took it is enough, whatever the others said.
+        assert_eq!(rex_outcome(&[REFUSED, WORKED, FAILED]), Some(RexOutcome::Worked));
+        assert_eq!(rex_outcome(&[REFUSED]), Some(RexOutcome::Refused));
+        assert_eq!(rex_outcome(&[FAILED, REFUSED]), Some(RexOutcome::Refused));
+        // Failed for another reason, or no app asked: nothing.
+        assert_eq!(rex_outcome(&[FAILED, FAILED]), None);
+        assert_eq!(rex_outcome(&[]), None);
+    }
+
+    #[test]
+    fn only_the_start_of_an_error_is_looked_at_for_remote_control() {
+        assert!(names_remote_control(b"error: Remote Control is turned off in this app"));
+        assert!(!names_remote_control(b"error: timed out"));
+        assert!(!names_remote_control(b"remote control"));
+        assert!(!names_remote_control(b""));
+        let mut at_edge = vec![b'x'; ERROR_LOOKED_AT - 14];
+        at_edge.extend_from_slice(b"Remote Control");
+        assert!(names_remote_control(&at_edge));
+        let mut past = vec![b'x'; ERROR_LOOKED_AT - 13];
+        past.extend_from_slice(b"Remote Control");
+        assert!(!names_remote_control(&past));
+    }
+
+    #[test]
+    fn only_the_start_of_an_error_is_kept_and_the_rest_is_read_away() {
+        let long = vec![b'x'; ERROR_LOOKED_AT * 3 + 7];
+        let mut reader = io::Cursor::new(long.clone());
+        assert_eq!(error_start(&mut reader), &long[..ERROR_LOOKED_AT]);
+        assert_eq!(reader.position(), long.len() as u64);
+        assert_eq!(error_start(&b"short"[..]), b"short");
+        assert_eq!(error_start(&b""[..]), b"");
+    }
+
+    fn sh(script: &str) -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", script]).stdin(Stdio::null());
+        c
+    }
+
+    #[test]
+    fn a_session_select_is_judged_by_its_status_and_its_error() {
+        assert_eq!(selected(&mut sh("echo ok")), WORKED);
+        assert_eq!(selected(&mut sh("echo 'Remote Control is off' >&2; exit 1")), REFUSED);
+        assert_eq!(selected(&mut sh("echo 'timed out' >&2; exit 1")), FAILED);
+        // A program that cannot be started failed for another reason.
+        assert_eq!(selected(&mut Command::new("/nonexistent/rex")), FAILED);
+    }
+
+    #[test]
+    fn a_long_error_is_read_to_its_end_and_only_its_start_counts() {
+        // Far more than a pipe holds, on both outputs, before the words: the run still ends, and
+        // words past the start are not read as a refusal.
+        let script = "head -c 300000 /dev/zero | tr '\\0' x >&2; head -c 300000 /dev/zero; echo 'Remote Control' >&2; exit 1";
+        assert_eq!(selected(&mut sh(script)), FAILED);
+        let script = "echo 'Remote Control is off' >&2; head -c 300000 /dev/zero >&2; exit 1";
+        assert_eq!(selected(&mut sh(script)), REFUSED);
     }
 }

@@ -4,7 +4,7 @@ What Code Alert must do, one file per area. Each rule has a number (`AP2.3`, `PN
 
 | Spec (prefix) | Owns (rules) | Owns (paths) |
 |---|---|---|
-| [agents](agents.md) (AG) | Which coding agents are supported; the files the app keeps; the launcher and bridge helper; the socket protocol; adding, checking and removing hook entries | `app/src/agents.rs`, `app/src/installer.rs`, `app/src/bin/bridge.rs`, `app/src/proto.rs`, `app/src/server.rs`, `app/src/paths.rs`, `app/tests/bridge.rs` |
+| [agents](agents.md) (AG) | Which coding agents are supported; the files the app keeps; the launcher and bridge helper; the socket protocol; adding, checking and removing hook entries | `app/src/agents.rs`, `app/src/installer.rs`, `app/src/bin/bridge.rs`, `app/src/shared_server.rs`, `app/src/codex_review.rs`, `app/src/proto.rs`, `app/src/server.rs`, `app/src/paths.rs`, `app/tests/bridge.rs` |
 | [sessions](sessions.md) (SE) | How an agent's events become sessions: event kinds, session keys, phases, titles, subagents, unread, stalled, long tasks, forgetting, effects | `app/src/model.rs`, `app/src/normalize.rs` |
 | [approvals](approvals.md) (AP) | How a held request is shown, answered and tied to the agent that asked; sample sessions; remembered rules | `app/src/respond.rs`, `mac/Sources/CodeAlert/Cards.swift` |
 | [panel](panel.md) (PN) | What the engine decides the panel shows: the snapshot, the closed pill, opening and closing, the list and its rows, colours, the wave, the subagent list, when finished work counts as seen | `app/src/engine.rs`, `app/src/present.rs`, `app/src/wave.rs`, `app/src/palette.rs` |
