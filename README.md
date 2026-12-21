@@ -140,6 +140,8 @@ open "mac/dist/Code Alert.app"
 
 Then open Settings (the sliders icon in the panel, or the menu bar icon) and connect your agents on the **Agents** tab. Sessions that are already running need a restart to pick it up.
 
+**If you use Rex**, open Rex's Settings and turn on **Remote Control** under **General**. Code Alert asks the Rex app to show the session and tab a pane is in, and Rex only takes that request with Remote Control on. Without it, a click brings Rex forward but stays on whatever was showing.
+
 <details>
 <summary><strong>Look around first, with made-up sessions</strong></summary>
 
