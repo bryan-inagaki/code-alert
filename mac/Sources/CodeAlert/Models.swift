@@ -381,6 +381,8 @@ struct Snapshot: Codable, Equatable {
     var download_update: Bool
     var cancel_update: Bool
     var relaunch_update: Bool
+    /// Show the Rex note at the bottom of the open panel (Shell MA22).
+    var rex_note: Bool
     var settings: Settings
     var agents: AgentsView
 }
