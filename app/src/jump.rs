@@ -6,6 +6,7 @@
 //! bringing the app itself forward.
 
 use code_alert::proto::BridgeContext;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -293,12 +294,24 @@ fn names_remote_control(error: &[u8]) -> bool {
     error[..error.len().min(ERROR_LOOKED_AT)].windows(WORDS.len()).any(|w| w == WORDS)
 }
 
-/// Runs one `session.select`. Both outputs are read to their end at once, so the run can never
-/// stall on a full pipe; a run that could not start counts as failed for another reason.
+/// Keeps the first `ERROR_LOOKED_AT` bytes of an error output and throws the rest away unread,
+/// reading on to its end so the program printing it never stalls on a full pipe.
+fn error_start(mut error: impl Read) -> Vec<u8> {
+    let mut start = Vec::with_capacity(ERROR_LOOKED_AT);
+    let _ = (&mut error).take(ERROR_LOOKED_AT as u64).read_to_end(&mut start);
+    let _ = io::copy(&mut error, &mut io::sink());
+    start
+}
+
+/// Runs one `session.select`. Its output is never read, so it goes nowhere; of its error only the
+/// start is kept (JP5.6). A run that could not start counts as failed for another reason.
 fn selected(command: &mut Command) -> Selected {
-    match command.stdout(Stdio::piped()).stderr(Stdio::piped()).output() {
-        Ok(out) => Selected { worked: out.status.success(), names_remote_control: names_remote_control(&out.stderr) },
-        Err(_) => Selected { worked: false, names_remote_control: false },
+    const FAILED: Selected = Selected { worked: false, names_remote_control: false };
+    let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::piped()).spawn() else { return FAILED };
+    let start = child.stderr.take().map(error_start).unwrap_or_default();
+    match child.wait() {
+        Ok(status) => Selected { worked: status.success(), names_remote_control: names_remote_control(&start) },
+        Err(_) => FAILED,
     }
 }
 
@@ -564,6 +577,16 @@ mod tests {
         let mut past = vec![b'x'; ERROR_LOOKED_AT - 13];
         past.extend_from_slice(b"Remote Control");
         assert!(!names_remote_control(&past));
+    }
+
+    #[test]
+    fn only_the_start_of_an_error_is_kept_and_the_rest_is_read_away() {
+        let long = vec![b'x'; ERROR_LOOKED_AT * 3 + 7];
+        let mut reader = io::Cursor::new(long.clone());
+        assert_eq!(error_start(&mut reader), &long[..ERROR_LOOKED_AT]);
+        assert_eq!(reader.position(), long.len() as u64);
+        assert_eq!(error_start(&b"short"[..]), b"short");
+        assert_eq!(error_start(&b""[..]), b"");
     }
 
     fn sh(script: &str) -> Command {
