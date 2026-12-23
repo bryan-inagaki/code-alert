@@ -7,6 +7,16 @@ test; they never sign or publish.
 
 `VERSION` below stands for the new version, such as `0.3.1`.
 
+Steps 4 to 8, up to the draft, are one command:
+
+```sh
+sh mac/scripts/ship.sh VERSION
+```
+
+It builds, opens the app for you to try, makes the feed and uploads a draft release, asking you
+before the try and before the upload. It never publishes. Run it again after any stop and it
+carries on where it stopped. The steps below are what it does, and what is left after it.
+
 ## 1. Decide the version
 
 Look at what merged since the last release: the milestone `Next release`, or
